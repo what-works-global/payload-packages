@@ -382,10 +382,13 @@ const isSafeDestination = (storedTo: string, finalDestination: string): boolean 
   return /^\/(?![/\\])/.test(finalDestination)
 }
 
-/** The canonical `path?search` of a destination (fragment ignored, host discarded). */
-const destinationPathSearch = (destination: string): string => {
+/** The canonical `path?search` of a destination (fragment ignored), or null when it's on another origin. */
+const sameOriginPathSearch = (destination: string, request: URL): null | string => {
   try {
-    const url = new URL(destination, 'https://payload.local')
+    const url = new URL(destination, request)
+    if (url.origin !== request.origin) {
+      return null
+    }
     return `${canonicalizePathname(url.pathname)}${canonicalizeSearch(url.search)}`
   } catch {
     return stripFragment(destination)
@@ -453,8 +456,9 @@ export const resolveRedirect = (
     }
 
     // Self-redirect skip. Fragments are ignored on purpose: they are never
-    // sent to the server, so `/pricing` → `/pricing#plans` would loop.
-    if (destinationPathSearch(destination) === requestPathSearch) {
+    // sent to the server, so `/pricing` → `/pricing#plans` would loop. Another
+    // origin with the same path (`/x` → `https://other.com/x`) is not a loop.
+    if (sameOriginPathSearch(destination, parsed) === requestPathSearch) {
       options?.onSkip?.({ destination, reason: 'self-redirect', redirect })
       continue
     }
