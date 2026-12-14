@@ -24,8 +24,16 @@ export type CreateRolesFieldAccessArgs = {
  * makes the admin panel render the field read-only, so a user without it can
  * never accidentally remove their own roles; API writes that include the field
  * without the permission succeed with the field silently kept unchanged —
- * Payload's field-access semantics. Writes without a user (seeds, init scripts,
- * the first-user registration) pass through, like the guard hooks.
+ * Payload's field-access semantics.
+ *
+ * Requests without a user are denied. Trusted server-side writes never reach
+ * this check: seeds and init scripts use the local API's default
+ * `overrideAccess: true`, and Payload's first-user registration also runs with
+ * `overrideAccess: true`, so field access is skipped for them entirely. What
+ * does reach it without a user is an anonymous REST/GraphQL request (a public
+ * signup on a collection with open `create`) or a local API call that opted
+ * into `overrideAccess: false` to enforce access as an anonymous visitor —
+ * both must never set roles, or anyone could register as an administrator.
  */
 export const createRolesFieldAccess = ({
   breakGlass,
@@ -35,7 +43,7 @@ export const createRolesFieldAccess = ({
   const requiredPermission = permissionFor(rolesCollectionSlug, 'update')
   return async ({ req }) => {
     if (!req.user) {
-      return true
+      return false
     }
     if (await hasPermission(req, requiredPermission)) {
       return true

@@ -155,7 +155,7 @@ Enabled by default (`preventPrivilegeEscalation`):
 - The `adminRole` is stricter still: it can only be assigned by a user who already holds it — full access through another role is not enough (see [lockout prevention](#the-admin-role-and-protected-roles-lockout-prevention) below).
 - Removing roles from **your own account** mirrors assignment: the roles you keep must cover the removed role's permissions — otherwise you could never assign it back, and one save would have locked you out. Removing a redundant role (e.g. dropping `Viewer` while you keep a `'*'` role) works; removing the role your access comes from is rejected with a 403. Removing roles from _other_ users is not restricted.
 - Adding permissions to a role (or creating a role) is limited to permissions the editor already holds.
-- Writes without a user — local API seeds, init scripts, the first-user registration — are never restricted.
+- Writes without a user — local API seeds, init scripts, the first-user registration — are never restricted by these guard hooks. That exemption does not extend to the roles field itself: an anonymous request can never set roles (see below).
 
 Note that managing users also requires the relevant collection permissions themselves (e.g. `users:update` to edit users, `roles:read` to see the roles being assigned).
 
@@ -167,6 +167,7 @@ Changing anyone's roles — your own account included — requires the `roles:up
 - **Creating or duplicating a user without `roles:update` produces a user with no roles** — roles in the create data are dropped the same way.
 - **Assigning roles to another user needs both permissions**: `users:update` to save their document at all, plus `roles:update` for the field.
 - **Self-removals fail loudly, not silently**: a user who does hold `roles:update` gets a 403 error (not a silent keep) when removing a role from their own account that their kept roles cannot cover — see the escalation rules above.
+- **Requests without a user can never set roles.** On a user collection with public `create` (self-registration), roles in an anonymous signup are dropped — over REST, GraphQL, or a local API call with `overrideAccess: false`. Local API seeds and init scripts are unaffected: they run with `overrideAccess: true` (the local API default), which skips field access. The first user registered through the admin panel still receives `firstUserRole`.
 - **Break-glass**: while no user in the system holds full access, the field stays writable for signed-in users so the [self-claim recovery](#the-admin-role-and-protected-roles-lockout-prevention) can proceed — the escalation guard still vets that write. Without an `adminRole` configured there is no such relaxation: make sure some role keeps `roles:update`, or roles can only be assigned through the local API.
 - **A roles field you defined yourself is left alone**: if your user collection already has a field with the roles field name, the guard hooks apply to it but the `roles:update` field gate does not. Use `rolesField.override` to replace the generated field's `access` when you want different rules.
 
