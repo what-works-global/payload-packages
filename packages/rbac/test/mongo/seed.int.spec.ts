@@ -3,7 +3,7 @@ import type { Payload } from 'payload'
 
 import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { createMemoryReplSet } from '@whatworks/dev-fixture/memory-db'
-import { buildConfig, getPayload } from 'payload'
+import { buildConfig, createLocalReq, getPayload } from 'payload'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import type { RbacPluginConfig } from '../../src/index.js'
@@ -82,6 +82,18 @@ const buildConfigWithUserSeed = (uri: string) =>
     telemetry: false,
   })
 
+// A self-registration setup: anonymous visitors may create users (the
+// README's public-form pattern). The roles field must still be closed to them.
+const buildPublicSignupConfig = (uri: string) =>
+  buildConfig({
+    collections: [{ slug: 'users', access: { create: () => true }, auth: true, fields: [] }],
+    db: mongooseAdapter({ connectOptions: { dbName: 'rbac-public-signup' }, url: uri }),
+    plugins: [rbacPlugin({ adminRole: 'Super Admin' })],
+    secret: 'rbac-mongo-public-signup-secret',
+    telemetry: false,
+    typescript: { autoGenerate: false },
+  })
+
 describe('rbac seeding on a replica set', () => {
   beforeAll(async () => {
     replSet = await createMemoryReplSet({ dbName: 'rbac-seed-int' })
@@ -124,6 +136,65 @@ describe('rbac seeding on a replica set', () => {
     // The bootstrap hook assigned the admin role to the first user.
     const user = users.docs[0] as unknown as { roles?: unknown[] }
     expect(Array.isArray(user.roles) ? user.roles.length : 0).toBeGreaterThan(0)
+
+    await payload.db.destroy?.()
+  })
+
+  it('drops roles from an anonymous public signup but not from a trusted seed', async () => {
+    const config = await buildPublicSignupConfig(replSet.uri)
+    const payload = await getPayload({ config, key: 'rbac-public-signup-int' })
+
+    const {
+      docs: [adminRole],
+    } = await payload.find({
+      collection: 'roles',
+      depth: 0,
+      where: { name: { equals: 'Super Admin' } },
+    })
+    expect(adminRole).toBeDefined()
+
+    // The owner, seeded over the local API (overrideAccess: true by default):
+    // the bootstrap hook makes them the administrator.
+    const owner = await payload.create({
+      collection: 'users',
+      data: { email: 'owner@example.com', password: 'test-password-123' },
+    })
+    expect((owner as unknown as { roles: unknown[] }).roles).toHaveLength(1)
+
+    const rolesOf = (doc: unknown) =>
+      ((doc as { roles?: unknown[] }).roles ?? []).map((r) =>
+        typeof r === 'object' && r ? (r as { id: unknown }).id : r,
+      )
+
+    // Anonymous signups asking for the admin role, the way REST/GraphQL run
+    // them (overrideAccess: false, no user) and the way a server action that
+    // enforces access as anonymous would. Each is created — but without roles.
+    for (const payloadAPI of ['REST', 'GraphQL', 'local'] as const) {
+      const req = await createLocalReq({}, payload)
+      req.payloadAPI = payloadAPI
+      const signup = await payload.create({
+        collection: 'users',
+        data: {
+          email: `mallory-${payloadAPI.toLowerCase()}@example.com`,
+          password: 'test-password-123',
+          roles: [adminRole.id],
+        } as never,
+        overrideAccess: false,
+        req,
+      })
+      expect(rolesOf(signup)).toEqual([])
+    }
+
+    // A trusted local API write may still assign roles explicitly.
+    const seeded = await payload.create({
+      collection: 'users',
+      data: {
+        email: 'seeded-admin@example.com',
+        password: 'test-password-123',
+        roles: [adminRole.id],
+      } as never,
+    })
+    expect(rolesOf(seeded).map(String)).toEqual([String(adminRole.id)])
 
     await payload.db.destroy?.()
   })

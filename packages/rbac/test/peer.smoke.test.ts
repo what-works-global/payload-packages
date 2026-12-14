@@ -774,6 +774,27 @@ describe('@whatworks/payload-rbac peer smoke', () => {
     ).rejects.toThrow(/can only be assigned by a user who holds it/)
   })
 
+  it('keeps the roles field closed to anonymous writes from every API', async () => {
+    const result = await rbacPlugin({ adminRole: 'admin' })(baseConfig())
+    const field = getCollection(result, 'users').fields.find(
+      (f) => 'name' in f && f.name === 'roles',
+    ) as RelationshipField
+    const anonymous = (payloadAPI: string) =>
+      ({ ...makeReq(result, null), payloadAPI }) as unknown as PayloadRequest
+
+    // A public signup (open `create`) must not be able to pick its own roles —
+    // over REST, GraphQL, or a local API call enforcing access as anonymous
+    // (`overrideAccess: false`, e.g. a server action handling a signup form).
+    // This holds even while the system is stranded: break-glass needs a user.
+    for (const payloadAPI of ['REST', 'GraphQL', 'local']) {
+      for (const operation of ['create', 'update'] as const) {
+        expect(await field.access?.[operation]?.({ req: anonymous(payloadAPI) } as never)).toBe(
+          false,
+        )
+      }
+    }
+  })
+
   it('locks the roles field to holders of roles:update', async () => {
     const result = await rbacPlugin({ adminRole: 'admin' })(baseConfig())
 
@@ -791,8 +812,9 @@ describe('@whatworks/payload-rbac peer smoke', () => {
       rolesFieldName: 'roles',
     })
 
-    // Writes without a user — seeds, the first-user registration — pass through.
-    expect(await access({ req: makeReq(result, null) } as never)).toBe(true)
+    // Requests without a user are denied — seeds and the first-user registration
+    // run with overrideAccess: true and never reach field access.
+    expect(await access({ req: makeReq(result, null) } as never)).toBe(false)
 
     // `roles:update` (or '*') makes the field writable.
     expect(
