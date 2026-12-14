@@ -87,7 +87,7 @@ const buildConfigWithUserSeed = (uri: string) =>
 const buildPublicSignupConfig = (uri: string) =>
   buildConfig({
     collections: [{ slug: 'users', access: { create: () => true }, auth: true, fields: [] }],
-    db: mongooseAdapter({ url: uri, connectOptions: { dbName: 'rbac-public-signup' } }),
+    db: mongooseAdapter({ connectOptions: { dbName: 'rbac-public-signup' }, url: uri }),
     plugins: [rbacPlugin({ adminRole: 'Super Admin' })],
     secret: 'rbac-mongo-public-signup-secret',
     telemetry: false,
@@ -177,7 +177,7 @@ describe('rbac seeding on a replica set', () => {
         data: {
           email: `mallory-${payloadAPI.toLowerCase()}@example.com`,
           password: 'test-password-123',
-          roles: [adminRole!.id],
+          roles: [adminRole.id],
         } as never,
         overrideAccess: false,
         req,
@@ -191,10 +191,10 @@ describe('rbac seeding on a replica set', () => {
       data: {
         email: 'seeded-admin@example.com',
         password: 'test-password-123',
-        roles: [adminRole!.id],
+        roles: [adminRole.id],
       } as never,
     })
-    expect(rolesOf(seeded).map(String)).toEqual([String(adminRole!.id)])
+    expect(rolesOf(seeded).map(String)).toEqual([String(adminRole.id)])
 
     await payload.db.destroy?.()
   })
