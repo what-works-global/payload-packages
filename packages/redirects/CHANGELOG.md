@@ -1,5 +1,11 @@
 # @whatworks/payload-redirects
 
+## 0.3.2
+
+### Patch Changes
+
+- dc9d54c: A redirect to another domain with the same path (`/course/foo` → `https://other.com/course/foo`) now fires. The self-redirect check compared only the path and query, ignoring the host, so it skipped these as loops. It now treats a destination as a self-redirect only when it's on the request's own origin too.
+
 ## 0.3.1
 
 ### Patch Changes
