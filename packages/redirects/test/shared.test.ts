@@ -262,6 +262,22 @@ describe('resolveRedirect', () => {
     expect(resolveRedirect(redirects, 'https://site.com/pricing')).toBeNull()
   })
 
+  it('skips an absolute destination on the same origin with the same path', () => {
+    const redirects: CachedRedirect[] = [
+      { ...base, from: '/pricing', to: 'https://site.com/pricing' },
+    ]
+    expect(resolveRedirect(redirects, 'https://site.com/pricing')).toBeNull()
+  })
+
+  it('follows a same-path redirect to another domain', () => {
+    const redirects: CachedRedirect[] = [
+      { ...base, from: '/course/foo', to: 'https://other.com/course/foo' },
+    ]
+    expect(resolveRedirect(redirects, 'https://site.com/course/foo')?.destination).toBe(
+      'https://other.com/course/foo',
+    )
+  })
+
   it('rejects open-redirect destinations that escape the origin', () => {
     const redirects: CachedRedirect[] = [{ ...base, from: '^/r/(.+)$', match: 'regex', to: '/$1' }]
     // `/r//evil.com` → `//evil.com`, which browsers treat as protocol-relative.
