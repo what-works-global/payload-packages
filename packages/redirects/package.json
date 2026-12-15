@@ -81,7 +81,7 @@
   "peerDependencies": {
     "@payloadcms/ui": ">=3.54.0 <4",
     "@vercel/edge-config": ">=1.0.0 <2",
-    "@vercel/functions": ">=2.2.0 <4",
+    "@vercel/functions": ">=2.2.0 <5",
     "next": ">=15.0.0 <17",
     "payload": ">=3.54.0 <4",
     "react": ">=19.0.0 <20",
