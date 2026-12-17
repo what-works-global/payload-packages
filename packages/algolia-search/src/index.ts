@@ -1,5 +1,10 @@
 export { createAlgoliaClientFactory } from './algolia.js'
-export { buildDefaultRecord, type BuildRecordArgs, buildSearchRecord } from './buildRecord.js'
+export {
+  buildDefaultRecord,
+  type BuildRecordArgs,
+  buildSearchRecord,
+  buildSearchRecords,
+} from './buildRecord.js'
 export {
   defaultContentLimit,
   defaultExcludeFields,
@@ -18,7 +23,9 @@ export { algoliaSearchPlugin } from './plugin.js'
 export {
   createReindexHandler,
   getAlgoliaSearchContext,
+  type ReindexArgs,
   type ReindexResult,
+  ReindexShrinkError,
   runAlgoliaReindex,
 } from './reindex.js'
 export { createRichTextToText, loadLexicalConverter } from './richText.js'
