@@ -1,6 +1,6 @@
 {
   "name": "@whatworks/payload-shared-uploads",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Payload plugin that shows production's uploads in every environment without copying them, and stops any environment from deleting or replacing a file it didn't store. Built on the official storage plugins.",
   "license": "MIT",
   "type": "module",
