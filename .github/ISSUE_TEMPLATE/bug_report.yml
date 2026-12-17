@@ -18,6 +18,7 @@ body:
         - "@whatworks/analytics"
         - "@whatworks/payload-audit-fields"
         - "@whatworks/payload-block-settings"
+        - "@whatworks/payload-db-copy"
         - "@whatworks/payload-heading-field"
         - "@whatworks/payload-utilities"
         - "@whatworks/payload-paths"
