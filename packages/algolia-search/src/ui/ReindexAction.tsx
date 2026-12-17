@@ -6,6 +6,8 @@ import React, { useCallback, useState } from 'react'
 export const reindexModalSlug = 'algolia-search-reindex'
 
 type ReindexResponse = {
+  /** Refused by `reindex.maxShrink`; `force=true` goes ahead. */
+  canForce?: boolean
   error?: string
   indexed?: Record<string, number>
   total?: number
@@ -14,7 +16,16 @@ type ReindexResponse = {
 export type ReindexActionProps = {
   /** Slugs of the collections configured for search, in config order. */
   collections: string[]
+  /** Set when a document can make several records, so totals aren't documents. */
+  countRecords?: boolean
   reindexPath: string
+}
+
+type Outcome = {
+  message: string
+  ok: boolean
+  /** The refused run's scope, when it can be repeated with `force`. */
+  refused?: { scope: null | string }
 }
 
 /** Magnifier whose lens is drawn as two refresh arrows — search + resync. */
@@ -260,8 +271,11 @@ const css = `
   font-size: calc(var(--base) * 0.65);
   line-height: 1.45;
 }
-.algolia-reindex__panel svg {
+.algolia-reindex__panel svg,
+.algolia-reindex__panel button {
   flex-shrink: 0;
+}
+.algolia-reindex__panel svg {
   width: calc(var(--base) * 0.8);
   height: calc(var(--base) * 0.8);
   margin-top: 1px;
@@ -311,13 +325,17 @@ const css = `
  * Header action: an icon next to the other admin header controls that opens
  * the reindex modal — rebuild the whole index (atomic) or one collection.
  */
-export const ReindexAction: React.FC<ReindexActionProps> = ({ collections, reindexPath }) => {
+export const ReindexAction: React.FC<ReindexActionProps> = ({
+  collections,
+  countRecords = false,
+  reindexPath,
+}) => {
   const { config } = useConfig()
   const { i18n } = useTranslation()
   const { closeModal, isModalOpen, openModal } = useModal()
 
   const [counts, setCounts] = useState<Record<string, number>>({})
-  const [outcome, setOutcome] = useState<{ message: string; ok: boolean } | null>(null)
+  const [outcome, setOutcome] = useState<null | Outcome>(null)
   /** `null` scope = all collections. */
   const [running, setRunning] = useState<{ scope: null | string } | null>(null)
 
@@ -336,29 +354,39 @@ export const ReindexAction: React.FC<ReindexActionProps> = ({ collections, reind
   )
 
   const run = useCallback(
-    (scope: null | string): void => {
+    (scope: null | string, force = false): void => {
       if (running) {
         return
       }
       setRunning({ scope })
       setOutcome(null)
 
-      const query = scope ? `?collection=${encodeURIComponent(scope)}` : ''
-      const url = `${config.serverURL ?? ''}${config.routes.api}${reindexPath}${query}`
+      const params = new URLSearchParams({
+        ...(scope ? { collection: scope } : {}),
+        ...(force ? { force: 'true' } : {}),
+      })
+      const query = params.toString()
+      const url = `${config.serverURL ?? ''}${config.routes.api}${reindexPath}${query && `?${query}`}`
       const scopeLabel = scope ? `“${labelFor(scope)}”` : 'all collections'
 
       void fetch(url, { credentials: 'include', method: 'POST' })
         .then(async (response) => {
           const body = (await response.json().catch(() => null)) as null | ReindexResponse
           if (!response.ok) {
-            throw new Error(body?.error ?? `Reindex failed (${response.status})`)
+            const message = body?.error ?? `Reindex failed (${response.status})`
+            setOutcome({ message, ok: false, refused: body?.canForce ? { scope } : undefined })
+            if (!isModalOpen(reindexModalSlug)) {
+              toast.error(message)
+            }
+            return
           }
           const indexed = body?.indexed
           if (indexed) {
             setCounts((previous) => ({ ...previous, ...indexed }))
           }
           const total = body?.total ?? 0
-          const message = `Indexed ${total} document${total === 1 ? '' : 's'} from ${scopeLabel}.`
+          const unit = countRecords ? 'record' : 'document'
+          const message = `Indexed ${total} ${unit}${total === 1 ? '' : 's'} from ${scopeLabel}.`
           setOutcome({ message, ok: true })
           if (!isModalOpen(reindexModalSlug)) {
             toast.success(message)
@@ -375,7 +403,15 @@ export const ReindexAction: React.FC<ReindexActionProps> = ({ collections, reind
           setRunning(null)
         })
     },
-    [config.routes.api, config.serverURL, isModalOpen, labelFor, reindexPath, running],
+    [
+      config.routes.api,
+      config.serverURL,
+      countRecords,
+      isModalOpen,
+      labelFor,
+      reindexPath,
+      running,
+    ],
   )
 
   return (
@@ -454,6 +490,15 @@ export const ReindexAction: React.FC<ReindexActionProps> = ({ collections, reind
               >
                 {outcome.ok && <CheckIcon />}
                 <span>{outcome.message}</span>
+                {outcome.refused && (
+                  <button
+                    className="algolia-reindex__row-button"
+                    onClick={() => run(outcome.refused?.scope ?? null, true)}
+                    type="button"
+                  >
+                    Rebuild anyway
+                  </button>
+                )}
               </div>
             )}
 

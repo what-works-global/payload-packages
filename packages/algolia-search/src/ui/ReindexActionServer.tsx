@@ -19,6 +19,7 @@ export type ReindexActionServerProps = {
  */
 export const ReindexActionServer = async ({
   collections,
+  countRecords,
   reindexPath,
   req,
 }: ReindexActionServerProps): Promise<null | React.JSX.Element> => {
@@ -42,5 +43,11 @@ export const ReindexActionServer = async ({
     return null
   }
 
-  return <ReindexAction collections={collections} reindexPath={reindexPath} />
+  return (
+    <ReindexAction
+      collections={collections}
+      countRecords={countRecords}
+      reindexPath={reindexPath}
+    />
+  )
 }

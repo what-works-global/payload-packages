@@ -135,4 +135,77 @@ describe('algoliaSearchPlugin', () => {
       warn.mockRestore()
     }
   })
+
+  describe('indexes', () => {
+    const twoIndexes = (overrides: Partial<AlgoliaSearchPluginConfig> = {}) =>
+      algoliaSearchPlugin({
+        algolia: { apiKey: 'key', appId: 'app' },
+        indexes: {
+          members: { collections: { pages: { splitContent: true }, tags: true }, index: 'm' },
+          public: { collections: { pages: true }, index: 'p', indexSettings: { hitsPerPage: 5 } },
+        },
+        indexSettings: { hitsPerPage: 9 },
+        ...overrides,
+      })(baseConfig()) as Config
+    const contextOf = (config: Config) =>
+      (config.custom as Record<string, AlgoliaSearchContext>)[pluginKey]
+
+    it('gives each index its own collections and settings, hooking each collection once', () => {
+      const result = twoIndexes()
+      const { members, public: publicIndex } = contextOf(result).indexes!
+      expect([members.indexName, publicIndex.indexName]).toEqual(['m', 'p'])
+      expect(Object.keys(members.collections)).toEqual(['pages', 'tags'])
+      expect(Object.keys(publicIndex.collections)).toEqual(['pages'])
+      expect(members.indexSettings).toMatchObject({ distinct: true, hitsPerPage: 9 })
+      expect(publicIndex.indexSettings).toMatchObject({ hitsPerPage: 5 })
+      expect(publicIndex.indexSettings).not.toHaveProperty('distinct')
+      expect(getCollection(result, 'pages').hooks?.afterChange).toHaveLength(2)
+      expect(getCollection(result, 'tags').hooks?.afterChange).toHaveLength(1)
+      expect(result.admin?.components?.actions?.[0]).toMatchObject({
+        clientProps: { collections: ['pages', 'tags'], countRecords: true },
+      })
+    })
+
+    it('refuses two entries sharing an index, and mixing with the single-index options', () => {
+      const same = { collections: { pages: true }, index: 'same' }
+      expect(() => twoIndexes({ indexes: { members: same, public: same } })).toThrow('"same"')
+      expect(() => twoIndexes({ collections: { pages: true } })).toThrow('one or the other')
+    })
+
+    it('pauses everything while any index has no name', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const unnamed = { collections: { pages: true }, index: undefined }
+        const named = { collections: { pages: true }, index: 'm' }
+        const context = contextOf(twoIndexes({ indexes: { members: named, public: unnamed } }))
+        expect(context.configured).toBe(false)
+        expect(context.indexes!.members.configured).toBe(false)
+      } finally {
+        warn.mockRestore()
+      }
+    })
+  })
+
+  it('keeps recordIndex filterable when an override limits the numeric attributes', () => {
+    const result = algoliaSearchPlugin(
+      pluginConfig({
+        collections: { pages: { splitContent: true } },
+        indexSettings: { numericAttributesForFiltering: ['year'] },
+      }),
+    )(baseConfig()) as Config
+    const context = (result.custom as Record<string, AlgoliaSearchContext>)[pluginKey]
+    expect(context.indexSettings).toMatchObject({
+      attributeForDistinct: 'documentID',
+      numericAttributesForFiltering: ['year', 'recordIndex'],
+    })
+  })
+
+  it('rejects settings that could not do what they say', () => {
+    const build = (overrides: Partial<AlgoliaSearchPluginConfig>) => () =>
+      algoliaSearchPlugin(pluginConfig(overrides))(baseConfig())
+    expect(build({ collections: { pages: { record: () => null, records: () => null } } })).toThrow(
+      'both record and records',
+    )
+    expect(build({ reindex: { maxShrink: 50 } })).toThrow('between 0 and 1')
+  })
 })

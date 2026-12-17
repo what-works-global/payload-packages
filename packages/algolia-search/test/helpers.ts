@@ -18,6 +18,7 @@ export const makeClient = () => ({
   replaceAllObjects: vi.fn((_args: unknown) => Promise.resolve({})),
   saveObject: vi.fn((_args: unknown) => Promise.resolve({})),
   saveObjects: vi.fn((_args: unknown) => Promise.resolve([])),
+  searchSingleIndex: vi.fn((_args: unknown) => Promise.resolve({ nbHits: 0 })),
   setSettings: vi.fn((_args: unknown) => Promise.resolve({})),
 })
 

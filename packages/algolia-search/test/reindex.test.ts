@@ -5,7 +5,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AlgoliaSearchContext } from '../src/index.js'
 
 import { createReindexHandler, pluginKey, runAlgoliaReindex } from '../src/index.js'
-import { makeClient, pagesCollection, tagsCollection, withClient } from './helpers.js'
+import { FakeAlgolia } from './fakeAlgolia.js'
+import { makeClient, makeContext, pagesCollection, tagsCollection, withClient } from './helpers.js'
 
 const pagesDocs = [
   { id: 1, slug: 'one', _status: 'published', body: 'First page body', title: 'Page one' },
@@ -93,6 +94,88 @@ describe('runAlgoliaReindex', () => {
 
     const { payload: unconfigured } = makePayload(withClient(client, { configured: false }))
     await expect(runAlgoliaReindex(unconfigured)).rejects.toThrow('missing Algolia credentials')
+  })
+})
+
+describe('reindex.maxShrink', () => {
+  const setup = (existing: number, maxShrink?: number) => {
+    const algolia = new FakeAlgolia()
+    const context = makeContext({
+      collections: { pages: {} },
+      getClient: algolia.getClient,
+    })
+    context.reindex.maxShrink = maxShrink
+    if (existing) {
+      algolia.indexes['test-index'] = new Map(
+        Array.from({ length: existing }, (_, i) => [
+          `pages:${i}`,
+          { collection: 'pages', objectID: `pages:${i}` },
+        ]),
+      )
+      algolia.settings['test-index'] = { attributesForFaceting: ['filterOnly(collection)'] }
+    }
+    // the rebuild always finds 2 published pages
+    return { algolia, context, payload: makePayload(context).payload }
+  }
+
+  it.each([undefined, 'pages'])(
+    'refuses, changing nothing, when too much would go (%s)',
+    async (collection) => {
+      const { algolia, payload } = setup(5, 0.5)
+      const before = { ...algolia.settings['test-index'] }
+      await expect(runAlgoliaReindex(payload, { collection })).rejects.toThrow(
+        /from 5 records to 2/,
+      )
+      expect(algolia.records('test-index')).toHaveLength(5)
+      expect(algolia.settings['test-index']).toEqual(before)
+    },
+  )
+
+  it('goes ahead at the limit, when growing, on a new index, when forced, or when unset', async () => {
+    for (const [existing, maxShrink, force] of [
+      [4, 0.5, false],
+      [1, 0.5, false],
+      [0, 0, false],
+      [5, 0.5, true],
+      [5, undefined, false],
+    ] as const) {
+      const { algolia, payload } = setup(existing, maxShrink)
+      await runAlgoliaReindex(payload, { force })
+      expect(algolia.records('test-index')).toHaveLength(2)
+    }
+  })
+
+  it('checks every index before writing to any', async () => {
+    const { algolia, context, payload } = setup(5, 0.5)
+    context.indexes = {
+      first: { ...context, indexName: 'new-index' },
+      second: { ...context },
+    }
+    await expect(runAlgoliaReindex(payload)).rejects.toThrow('"test-index"')
+    expect(algolia.records('new-index')).toHaveLength(0)
+  })
+
+  it('stops when the current size cannot be read', async () => {
+    const { algolia, payload } = setup(5, 0.5)
+    algolia.client.searchSingleIndex = () => Promise.reject(new Error('timeout'))
+    await expect(runAlgoliaReindex(payload)).rejects.toThrow('timeout')
+    expect(algolia.records('test-index')).toHaveLength(5)
+  })
+
+  it('answers 409 from the endpoint, and 200 with force=true', async () => {
+    const { algolia, context, payload } = setup(5, 0.5)
+    payload.logger.warn = vi.fn()
+    const post = (query: Record<string, string>) =>
+      createReindexHandler(context)({
+        payload,
+        query,
+        user: { id: 1 },
+      } as unknown as PayloadRequest)
+    const refused = await post({})
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ canForce: true })
+    expect((await post({ force: 'true' })).status).toBe(200)
+    expect(algolia.records('test-index')).toHaveLength(2)
   })
 })
 
