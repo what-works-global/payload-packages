@@ -113,6 +113,45 @@ describe('showing files', () => {
     expect(signed.bytes).toBeGreaterThan(50)
   })
 
+  it.each(['production', 'staging', 'development'] as const)(
+    'forgets a size’s address once the image is too small for it (%s)',
+    async (environment) => {
+      const site = await world.start({ db: `shrunk-${environment}`, environment })
+      const fileOf = async (pixels: number) => {
+        const data = await image(undefined, pixels)
+        return { name: 'shrinks.png', data, mimetype: 'image/png', size: data.length }
+      }
+      const collection = 'media'
+      const read = (id: string) => site.payload.findByID({ id, collection } as never) as any
+      const made = (await site.payload.create({
+        collection,
+        data: {},
+        file: await fileOf(60),
+      } as never)) as any
+      expect(made.thumbnailURL).toContain('30x30')
+
+      await site.payload.update({
+        id: made.id,
+        collection,
+        data: {},
+        file: await fileOf(10),
+      } as never)
+      const saved = await native(site, 'media').findOne({})
+      expect(saved.sizes.thumbnail).toMatchObject({ filename: null, url: null })
+
+      // As the official plugin leaves it.
+      await native(site, 'media').updateOne(
+        {},
+        { $set: { 'sizes.thumbnail.url': made.thumbnailURL, thumbnailURL: made.thumbnailURL } },
+      )
+      expect(await read(made.id)).toMatchObject({
+        sizes: { thumbnail: { url: null } },
+        thumbnailURL: null,
+        url: expect.stringContaining('shrinks'),
+      })
+    },
+  )
+
   it('gives an address builder what the official plugin gives it', async () => {
     const seen: { key: string; prefix?: string }[] = []
     const site = await world.start({

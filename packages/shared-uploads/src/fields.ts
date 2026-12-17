@@ -170,6 +170,11 @@ export const withAddresses = (
       value: unknown
     },
   ): unknown => {
+    // An image replaced by one too small for a size keeps that size's old address, though the
+    // file is gone. Without it, the admin shows the whole image.
+    if (filename === null) {
+      return null
+    }
     if (!filename || !store) {
       return value
     }

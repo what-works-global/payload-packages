@@ -20,8 +20,8 @@ export type Layout = 'folder' | 'own-bucket'
 /** The folders collections use on production. */
 export type Folders = { media?: string; private?: string }
 
-export const image = (background = '#c00'): Promise<Buffer> =>
-  sharp({ create: { background, channels: 3, height: 60, width: 60 } })
+export const image = (background = '#c00', pixels = 60): Promise<Buffer> =>
+  sharp({ create: { background, channels: 3, height: pixels, width: pixels } })
     .png()
     .toBuffer()
 
