@@ -25,6 +25,7 @@ body:
         - "@whatworks/payload-rbac"
         - "@whatworks/payload-redirects"
         - "@whatworks/payload-select-search-field"
+        - "@whatworks/payload-shared-uploads"
         - "@whatworks/payload-sitemap"
         - "@whatworks/payload-switch-env"
         - "New package / not sure"
