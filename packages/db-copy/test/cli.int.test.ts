@@ -25,8 +25,14 @@ describe('the command', () => {
       `import { defineConfig } from ${JSON.stringify(path.join(root, 'src/index.ts'))}
 type Config = { collections: { pages: object; users: object }; globals: object }
 export default defineConfig<Config>({
-  from: process.env.LIVE_URI,
-  targets: { mine: { to: process.env.MY_URI, after: 'node -e "console.log(process.env.LIVE_URI)"' } },
+  databases: {
+    live: { read: process.env.LIVE_URI },
+    mine: { write: process.env.MY_URI, after: 'node -e "console.log(process.env.LIVE_URI)"' },
+    elsewhere: {
+      address: 'mongodb+srv://cluster.example.test/site',
+      read: { hint: 'a vault', uri: () => { throw new Error('fetched a login nobody asked for') } },
+    },
+  },
   collections: { pages: 'copy', users: 'empty' },
   ${image ? `dockerImage: ${JSON.stringify(image)},` : ''}
 })
@@ -60,18 +66,32 @@ export default defineConfig<Config>({
       status: 0,
     })
     expect(run('production')).toEqual({
-      output: `There's no target called "production". The config has "mine".\n`,
+      output:
+        'A database is named with --from and --to now. Did you mean: db-copy --from <name> --to production\n',
+      status: 1,
+    })
+    expect(run('--from', 'live', '--to', 'production')).toEqual({
+      output: `There's no database called "production". The config has "live", "mine", "elsewhere".\n`,
       status: 1,
     })
     expect(run('--nope').output).toContain("Unknown option '--nope'")
-    expect(run('restore').output).toContain('Say which target')
-    expect(run().output).toContain('add --allow-writable-source')
+    expect(run('restore').output).toContain('Say which database')
+    expect(run('restore', 'mine', '--from', 'live').output).toContain('Leave out --from')
+    // Without --from it lists what's there, and fetches nothing.
+    const listed = run()
+    expect(listed.status).toBe(1)
+    expect(listed.output).toMatch(
+      /mine +write +127\.0\.0\.1:\d+\/laptop\d+ +\(the default target\)/,
+    )
+    expect(listed.output).toMatch(/elsewhere +read +cluster\.example\.test\/site\n +read: a vault/)
+    expect(listed.output).not.toContain('nobody asked for')
+    expect(run('--from', 'live').output).toContain('add --allow-writable-source')
   })
 
   it.skipIf(!tools)('copies, using the config and env files in the folder', async () => {
-    const asked = run('--allow-writable-source')
+    const asked = run('--from', 'live', '--allow-writable-source')
     expect(asked).toMatchObject({ output: expect.stringContaining('Add --yes'), status: 1 })
-    const { output, status } = run('--allow-writable-source', '--yes')
+    const { output, status } = run('--from', 'live', '--allow-writable-source', '--yes')
     expect(output).toContain(`now has a copy`)
     expect(output.trim().split('\n').at(-1)).toBe(databases.uri('laptop'))
     expect(status).toBe(0)

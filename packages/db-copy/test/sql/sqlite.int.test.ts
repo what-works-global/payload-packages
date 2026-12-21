@@ -38,9 +38,8 @@ describe('SQLite on its own', () => {
     )
     await runCopy({
       collections: { default: 'copy' },
-      from: live.uri,
+      databases: { live: { read: live.uri }, local: { write: laptop.uri } },
       tables: { odd: 'copy' },
-      targets: { local: { to: laptop.uri } },
     })
     const look = `SELECT id, CAST(big AS text) AS big, typeof(real_one) AS kind, real_one, hex(code) AS code, code IS NULL AS none, words, CAST(twice AS text) AS twice FROM odd ORDER BY id`
     expect(await databases.query(laptop.uri, look)).toEqual(await databases.query(live.uri, look))
@@ -75,11 +74,10 @@ describe('SQLite on its own', () => {
       runCopy(
         {
           collections: { default: 'copy' },
-          from: live.uri,
-          targets: { local: { to: laptop.uri } },
+          databases: { live: { read: live.uri }, local: { write: laptop.uri } },
         },
         undefined,
-        { confirm: laptop.uri.split('/').at(-1) },
+        { confirm: 'local' },
         person,
       ),
     ).rejects.toThrow(/another one has taken over/)
@@ -92,9 +90,12 @@ describe('SQLite on its own', () => {
     expect((await laptop.read(false)).pages).toEqual(before)
     // The note is old, so the next one takes over in turn, and tidies up.
     await runCopy(
-      { collections: { default: 'copy' }, from: live.uri, targets: { local: { to: laptop.uri } } },
+      {
+        collections: { default: 'copy' },
+        databases: { live: { read: live.uri }, local: { write: laptop.uri } },
+      },
       undefined,
-      { confirm: laptop.uri.split('/').at(-1) },
+      { confirm: 'local' },
     )
     expect((await laptop.read()).pages).toEqual(live.contents!.pages)
   })
@@ -117,11 +118,10 @@ describe('SQLite on its own', () => {
       runCopy(
         {
           collections: { default: 'copy' },
-          from: live.uri,
-          targets: { local: { to: laptop.uri } },
+          databases: { live: { read: live.uri }, local: { write: laptop.uri } },
         },
         undefined,
-        { confirm: laptop.uri.split('/').at(-1) },
+        { confirm: 'local' },
         person,
       ),
     ).rejects.toThrow(/activity_log/)

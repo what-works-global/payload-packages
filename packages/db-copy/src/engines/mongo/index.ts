@@ -4,6 +4,7 @@ import type { Engine, OpenArgs, Session } from '../../engine.js'
 import type { CopyPlan, Inventory } from './plan.js'
 
 import { loadDriver } from '../../driver.js'
+import { sourceOf } from '../../engine.js'
 import { DbCopyError } from '../../errors.js'
 import { redact } from '../index.js'
 import { wholeVersionsNote } from '../rules.js'
@@ -36,6 +37,7 @@ import {
   hasLocalAddress,
   hostsOf,
   isOnThisComputer,
+  matchesPin,
   pointsAtSame,
   secretsIn,
   withAuthSource,
@@ -82,8 +84,8 @@ const open = async (
       )
     }
   }
-  const from = await connect(run.from, '`from`')
-  const source = run.sourceName ? await connect(run.source, `"${run.sourceName}"`) : from
+  // Undoing a copy has no source, and never asks for one.
+  const source = (run.source ? await connect(run.source, `"${run.sourceName}"`) : undefined) as Db
   const target = await connect(run.target, `"${run.targetName}"`)
 
   let planned:
@@ -109,11 +111,11 @@ const open = async (
     dropPrevious: () => dropPrevious(target),
     hasUnmarkedData: async () =>
       !(await isMarked(target)) && (await hasRecords(target, ready().targetInventory)),
-    hosts: await reportedHosts(from),
+    hosts: run.source ? await reportedHosts(source) : [],
     isLocal: async () => isOnThisComputer(run.target, await reportedHosts(target)),
-    isSameAs: (other) => isSameDatabase(other === 'from' ? from : source, target),
+    isSameAsSource: () => (run.source ? isSameDatabase(source, target) : Promise.resolve(false)),
     load: async (say) => {
-      const [source, target] = [run.source, run.target].map((uri) =>
+      const [source, target] = [sourceOf(run), run.target].map((uri) =>
         withAuthSource(uri, authSources.get(uri)),
       )
       loader = new Loader({ source, target, tools: findOnce() })
@@ -143,7 +145,7 @@ const open = async (
       const sourceInventory = await inspect(source)
       const targetInventory = await inspect(target)
       if (![...sourceInventory.collections.keys()].some((name) => !isOwn(name))) {
-        throw new DbCopyError(`There's nothing in ${describe(run.source)} to copy.`)
+        throw new DbCopyError(`There's nothing in ${describe(sourceOf(run))} to copy.`)
       }
       const plan = buildPlan({
         collections: run.collections,
@@ -195,7 +197,7 @@ const open = async (
     undo: async () => {
       await undo(target)
     },
-    writePrivileges: () => writePrivileges(from),
+    writePrivileges: () => (run.source ? writePrivileges(source) : Promise.resolve([])),
   }
 }
 
@@ -209,6 +211,7 @@ export const mongo: { open: typeof open } & Engine = {
   hostsOf,
   isAddress: matches,
   matches,
+  matchesPin,
   mistakenHint: 'If it was restored from a snapshot of that database, empty it first.',
   open,
   pointsAtSame,

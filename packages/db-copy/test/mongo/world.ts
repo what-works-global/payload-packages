@@ -85,12 +85,13 @@ export const indexes = async (db: Db, name: string): Promise<string[]> =>
     .map((index) => `${index.name}${index.unique ? ' unique' : ''}`)
     .sort()
 
-type Typed = { fromTarget?: string; targetName?: string }
+/** What was typed: `--from`, and `--to` or the name after `restore`. */
+export type Typed = { from?: string; to?: string }
 
 const optionsFor = (typed: Typed, options: Partial<RunOptions>): RunOptions => ({
   allowWritableSource: true,
   directory: process.cwd(),
-  isNamed: Boolean(typed.targetName),
+  isNamed: Boolean(typed.to),
   open: (args) => mongo.open(args, tools),
   yes: true,
   ...options,
@@ -102,7 +103,7 @@ export const runCopy = async (
   options: Partial<RunOptions> = {},
   person = script(),
 ) => {
-  await copy(config, resolveRun(config, typed), optionsFor(typed, options), person.terminal)
+  await copy(config, await resolveRun(config, typed), optionsFor(typed, options), person.terminal)
   return person
 }
 
@@ -112,7 +113,9 @@ export const runRestore = async (
   options: Partial<RunOptions> = {},
   person = script(),
 ) => {
-  await restore(config, resolveRun(config, typed), optionsFor(typed, options), person.terminal)
+  // Like `db-copy restore <name>`: only the target. Tests pass their copy's arguments too.
+  const run = await resolveRun(config, { isRestore: true, to: typed.to })
+  await restore(config, run, optionsFor(typed, options), person.terminal)
   return person
 }
 

@@ -9,10 +9,12 @@ export const defineConfig = <C extends GeneratedConfig>(config: DbCopyConfig<C>)
 
 export type {
   CollectionRules,
+  Database,
   DbCopyConfig,
   GeneratedConfig,
   GlobalRules,
   InternalCollection,
+  Login,
   Rule,
-  Target,
+  Uri,
 } from './types.js'

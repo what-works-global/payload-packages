@@ -13,7 +13,7 @@ import { lock, swap, undo } from '../../src/engines/mongo/journal.js'
 import { copy } from '../../src/run.js'
 import { contents, runCopy, script, startWorld, tools, type World } from './world.js'
 
-const local = { targetName: 'local' }
+const local = { from: 'live', to: 'local' }
 
 describe('when something goes wrong', () => {
   let world: World
@@ -32,10 +32,9 @@ describe('when something goes wrong', () => {
     await laptop.collection('media').insertOne({ filename: 'mine.png' })
     const config: LooseConfig = {
       collections: { media: 'copy', pages: 'copy', posts: 'copy' },
-      from: uri('live'),
-      targets: { local: { to: uri('laptop') } },
+      databases: { live: { read: uri('live') }, local: { write: uri('laptop') } },
     }
-    return { before: await contents(laptop), config, confirm: name('laptop'), laptop, production }
+    return { before: await contents(laptop), config, confirm: 'local', laptop, production }
   }
 
   /** A database that stops working after a number of renames, like a closed laptop. */
@@ -133,7 +132,7 @@ describe('when something goes wrong', () => {
       await expect(
         copy(
           config,
-          resolveRun(config, local),
+          await resolveRun(config, local),
           { ...options, open: (args) => mongo.open(args, broken) },
           script().terminal,
         ),
@@ -239,12 +238,14 @@ describe('logins', () => {
   it.skipIf(!tools)('reads with the limited login, and refuses one that can write', async () => {
     const configWith = (name: string): LooseConfig => ({
       collections: { pages: 'copy' },
-      from: login(name, 'live'),
-      targets: { local: { to: login('laptop', 'laptop') } },
+      databases: {
+        live: { read: login(name, 'live') },
+        local: { write: login('laptop', 'laptop') },
+      },
     })
     const options = { allowWritableSource: false }
     await expect(runCopy(configWith('writer'), local, options)).rejects.toThrow(
-      /can change the live database \(.*insert.*\)/,
+      /The login for "live" can change it \(.*insert.*\)/,
     )
     await runCopy(configWith('reader'), local, options)
     const client = await open(login('laptop', 'laptop'))
@@ -254,11 +255,13 @@ describe('logins', () => {
   it('never shows a password when it can’t connect', async () => {
     const config: LooseConfig = {
       collections: { pages: 'copy' },
-      from: login('reader', 'live').replace('reader-p%40ss', 'wrong-secret'),
-      targets: { local: { to: login('laptop', 'laptop') } },
+      databases: {
+        live: { read: login('reader', 'live').replace('reader-p%40ss', 'wrong-secret') },
+        local: { write: login('laptop', 'laptop') },
+      },
     }
     const error = (await runCopy(config, local).catch((caught: unknown) => caught)) as Error
-    expect(error.message).toMatch(/Couldn't connect to `from` \(127\.0\.0\.1:\d+\/live\)/)
+    expect(error.message).toMatch(/Couldn't connect to "live" \(127\.0\.0\.1:\d+\/live\)/)
     expect(error.message).not.toContain('secret')
   })
 })

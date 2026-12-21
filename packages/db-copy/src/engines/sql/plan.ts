@@ -301,12 +301,12 @@ export const planTables = async ({
   config: LooseConfig
   /** Whether the source has any records like this. */
   has: (table: string, where: string) => Promise<boolean>
-  run: { collections: LooseRules; globals?: LooseRules | Rule }
+  run: { collections: LooseRules; globals?: LooseRules | Rule; tables?: Record<string, Rule> }
   source: SqlInventory
   target: SqlInventory
 }): Promise<SqlPlan> => {
-  const { names, tables, versions } = config
-  const { collections, globals } = run
+  const { names, versions } = config
+  const { collections, globals, tables } = run
   const args = { collections, globals, names, source, tables, target, versions }
   const hasLatest = new Set<string>()
   for (const { table, where } of buildSqlPlan({ ...args, hasLatest }).create) {

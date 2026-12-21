@@ -7,34 +7,47 @@ export type Environment = Record<string, string | undefined>
 
 /**
  * The environment for a target's `after` command. Left alone, `payload migrate` picks its
- * own database, so with the wrong environment set it would migrate production.
+ * own database, so with the wrong environment set it could migrate the source, or anything
+ * else the config names.
  *
- * One database can have many addresses, so this doesn't try to spot the live one's. Every
+ * One database can have many addresses, so this doesn't try to recognise each one. Every
  * address of the same kind of database is replaced with the target's, and anything else
- * that names the live server is blanked. Blank, not removed: tools that load `.env` files
- * fill in whatever is missing.
+ * that names the source's server, or a server the config pins, is blanked. Blank, not
+ * removed: tools that load `.env` files fill in whatever is missing.
  */
 export const environmentFor = (
   environment: Environment,
-  { from, hosts = [], target }: { from: string; hosts?: string[]; target: string },
+  {
+    hosts = [],
+    pinned = [],
+    source,
+    target,
+  }: { hosts?: string[]; pinned?: string[]; source?: string; target: string },
 ): Environment => {
-  const engine = findEngine(from)
+  const engine = findEngine(target)
   if (!engine) {
     return environment
   }
-  const live = new Set(
-    [...engine.hostsOf(from), ...hosts.map((host) => host.replace(/:\d+$/, ''))].map((host) =>
-      host.toLowerCase(),
-    ),
+  const others = [source, ...pinned].filter(
+    (uri): uri is string => uri !== undefined && findEngine(uri) === engine,
+  )
+  const elsewhere = new Set(
+    [
+      ...others.flatMap((uri) => engine.hostsOf(uri)),
+      ...hosts.map((host) => host.replace(/:\d+$/, '')),
+    ].map((host) => host.toLowerCase()),
   )
   const valueFor = (name: string, value: string | undefined): string | undefined => {
     if (!value) {
       return value
     }
-    if (engine.isAddress(value) || (engine.matches(value) && engine.pointsAtSame(value, from))) {
+    if (
+      engine.isAddress(value) ||
+      (engine.matches(value) && others.some((other) => engine.pointsAtSame(value, other)))
+    ) {
       return target
     }
-    const isPart = live.has(value.trim().toLowerCase().replace(/:\d+$/, ''))
+    const isPart = elsewhere.has(value.trim().toLowerCase().replace(/:\d+$/, ''))
     return engine.variables.includes(name) || isPart ? '' : value
   }
   return Object.fromEntries(

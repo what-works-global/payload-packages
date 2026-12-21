@@ -150,7 +150,8 @@ const openAndRead = async (
 
 export type World = Awaited<ReturnType<typeof startWorld>>
 
-type Typed = { fromTarget?: string; targetName?: string }
+/** What was typed: `--from`, and `--to` or the name after `restore`. */
+type Typed = { from?: string; to?: string }
 
 const optionsFor = (options: Partial<RunOptions>): RunOptions => ({
   allowWritableSource: true,
@@ -162,21 +163,23 @@ const optionsFor = (options: Partial<RunOptions>): RunOptions => ({
 
 export const runCopy = async (
   config: LooseConfig,
-  typed: Typed = { targetName: 'local' },
+  typed: Typed = { from: 'live', to: 'local' },
   options: Partial<RunOptions> = {},
   person = script(),
 ) => {
-  await copy(config, resolveRun(config, typed), optionsFor(options), person.terminal)
+  await copy(config, await resolveRun(config, typed), optionsFor(options), person.terminal)
   return person
 }
 
 export const runRestore = async (
   config: LooseConfig,
-  typed: Typed = { targetName: 'local' },
+  typed: Typed = { to: 'local' },
   options: Partial<RunOptions> = {},
   person = script(),
 ) => {
-  await restore(config, resolveRun(config, typed), optionsFor(options), person.terminal)
+  // Like `db-copy restore <name>`: only the target. Tests pass their copy's arguments too.
+  const run = await resolveRun(config, { isRestore: true, to: typed.to })
+  await restore(config, run, optionsFor(options), person.terminal)
   return person
 }
 

@@ -8,15 +8,7 @@ import type { LooseConfig } from '../../src/types.js'
 import { script } from '../mongo/world.js'
 import { startPayload } from '../shared/payload.js'
 import { everyKind, proxy } from './databases.js'
-import {
-  databaseName,
-  elsewhere,
-  runCopy,
-  runRestore,
-  shapeOf,
-  startWorld,
-  type World,
-} from './world.js'
+import { elsewhere, runCopy, runRestore, shapeOf, startWorld, type World } from './world.js'
 
 const everything: LooseConfig['collections'] = { default: 'copy' }
 const withoutPeople: LooseConfig['collections'] = {
@@ -33,10 +25,16 @@ describe.each(everyKind())('protecting $name', (databases) => {
   afterAll(() => world?.stop())
 
   const { dump, query } = databases
-  const staging = (to: string, more: object = {}): LooseConfig['targets'] => ({
-    staging: { to, ...more },
+  const staging = (to: string, more: object = {}): LooseConfig['databases'] => ({
+    staging: { write: to, ...more },
   })
-  const toStaging = { targetName: 'staging' }
+  const toStaging = { from: 'live', to: 'staging' }
+  /** Where a database is, without its login or token. */
+  const address = (uri: string) =>
+    uri
+      .replace(/\/\/[^@/]*@/, '//')
+      .replace(/([?&])authToken=[^&]*/, '$1')
+      .replace(/[?&]$/, '')
   const withPayload = async <T>(
     uri: string,
     work: (payload: Payload) => Promise<T>,
@@ -50,7 +48,7 @@ describe.each(everyKind())('protecting $name', (databases) => {
     }
   }
 
-  it('never writes to the live database, however it is addressed', async () => {
+  it('never copies into its source, however it is addressed', async () => {
     const live = await world.site('live')
     const before = await dump(live.uri)
     const others = live.uri.startsWith('file:')
@@ -62,26 +60,46 @@ describe.each(everyKind())('protecting $name', (databases) => {
         })()
       : [live.uri.replace('127.0.0.1', 'localhost')]
     for (const to of [live.uri, ...others]) {
-      const config = { collections: everything, from: live.uri, targets: staging(to) }
-      const options = { ...elsewhere, confirm: databaseName(to) }
-      await expect(runCopy(config, toStaging, options)).rejects.toThrow(/same database as `from`/)
-      await expect(runRestore(config, toStaging, options)).rejects.toThrow(
-        /same database as `from`/,
-      )
+      const config = {
+        collections: everything,
+        databases: { live: { read: live.uri }, ...staging(to) },
+      }
+      const options = { ...elsewhere, confirm: 'staging' }
+      await expect(runCopy(config, toStaging, options)).rejects.toThrow(/are the same database/)
     }
     expect(await dump(live.uri)).toEqual(before)
   })
 
-  it('notices the live database by its contents when the address gives nothing away', async () => {
+  it('never writes where a login points away from its `address`', async () => {
+    const live = await world.site('live')
+    const other = await world.site('staging')
+    const before = await dump(live.uri)
+    const config = {
+      collections: everything,
+      databases: {
+        live: { read: other.uri },
+        ...staging(live.uri, { address: address(other.uri) }),
+      },
+    }
+    const options = { ...elsewhere, confirm: 'staging' }
+    await expect(runCopy(config, toStaging, options)).rejects.toThrow(/points at/)
+    await expect(runRestore(config, { to: 'staging' }, options)).rejects.toThrow(/points at/)
+    expect(await dump(live.uri)).toEqual(before)
+  })
+
+  it('notices its source by its contents when the address gives nothing away', async () => {
     if (databases.name === 'SQLite') {
       return
     }
     const live = await world.site('live')
     const before = await dump(live.uri)
     const { stop, uri: to } = await proxy(live.uri)
-    const config = { collections: everything, from: live.uri, targets: staging(to) }
-    const options = { ...elsewhere, confirm: databaseName(to) }
-    await expect(runCopy(config, toStaging, options)).rejects.toThrow(/same database as `from`/)
+    const config = {
+      collections: everything,
+      databases: { live: { read: live.uri }, ...staging(to) },
+    }
+    const options = { ...elsewhere, confirm: 'staging' }
+    await expect(runCopy(config, toStaging, options)).rejects.toThrow(/are the same database/)
     expect(await dump(live.uri)).toEqual(before)
 
     // People are using the site, so no two looks at it are quite the same.
@@ -92,7 +110,7 @@ describe.each(everyKind())('protecting $name', (databases) => {
       }
     })()
     for (let tries = 0; tries < 3; tries++) {
-      await expect(runCopy(config, toStaging, options)).rejects.toThrow(/same database as `from`/)
+      await expect(runCopy(config, toStaging, options)).rejects.toThrow(/are the same database/)
     }
     isBusy = false
     await traffic
@@ -106,10 +124,9 @@ describe.each(everyKind())('protecting $name', (databases) => {
     const before = await dump(laptop.uri)
     const config = {
       collections: everything,
-      from: live.uri,
-      targets: { local: { to: laptop.uri } },
+      databases: { live: { read: live.uri }, local: { write: laptop.uri } },
     }
-    const typed = { confirm: databaseName(laptop.uri) }
+    const typed = { confirm: 'local' }
     await runCopy(config, undefined, { dryRun: true })
     expect(await dump(laptop.uri)).toEqual(before)
 
@@ -136,11 +153,10 @@ describe.each(everyKind())('protecting $name', (databases) => {
     const laptop = await world.site('laptop')
     const config = {
       collections: everything,
-      from: live.uri,
-      targets: { local: { to: laptop.uri } },
+      databases: { live: { read: live.uri }, local: { write: laptop.uri } },
     }
     await expect(runCopy(config)).rejects.toThrow(/Add --confirm/)
-    await runCopy(config, undefined, { confirm: databaseName(laptop.uri) })
+    await runCopy(config, undefined, { confirm: 'local' })
     // Now it's a copy, so --yes is enough.
     await runCopy(config)
     expect((await laptop.read()).users).toEqual(live.contents!.users)
@@ -151,10 +167,9 @@ describe.each(everyKind())('protecting $name', (databases) => {
     const laptop = await world.site('laptop')
     const config = {
       collections: everything,
-      from: live.uri,
-      targets: { local: { to: laptop.uri } },
+      databases: { live: { read: live.uri }, local: { write: laptop.uri } },
     }
-    const options = { confirm: databaseName(laptop.uri) }
+    const options = { confirm: 'local' }
     const letGo = await databases.hold(laptop.uri)
     const before = await dump(laptop.uri)
     await expect(runCopy(config, undefined, options)).rejects.toThrow(/Another copy/)
@@ -169,8 +184,7 @@ describe.each(everyKind())('protecting $name', (databases) => {
     const laptop = await world.site()
     await runCopy({
       collections: withoutPeople,
-      from: live.uri,
-      targets: { local: { to: laptop.uri } },
+      databases: { live: { read: live.uri }, local: { write: laptop.uri } },
       versions: 'all',
     })
     const was = live.contents!
@@ -215,8 +229,7 @@ describe.each(everyKind())('protecting $name', (databases) => {
     await expect(
       runCopy({
         collections: { default: 'copy', users: 'empty' },
-        from: live.uri,
-        targets: { local: { to: laptop.uri } },
+        databases: { live: { read: live.uri }, local: { write: laptop.uri } },
       }),
     ).rejects.toThrow(/"two_factors" needs its "users", which is being emptied/)
   })
@@ -229,11 +242,13 @@ describe.each(everyKind())('protecting $name', (databases) => {
       runCopy(
         {
           collections: withoutPeople,
-          from: live.uri,
-          targets: staging(other.uri, { collections: { twoFactors: 'keep' } }),
+          databases: {
+            live: { read: live.uri },
+            ...staging(other.uri, { collections: { twoFactors: 'keep' } }),
+          },
         },
         toStaging,
-        { ...elsewhere, confirm: databaseName(other.uri) },
+        { ...elsewhere, confirm: 'staging' },
       ),
     ).rejects.toThrow(/1 kept record in "two_factors" need/)
     expect(await dump(other.uri)).toEqual(before)
@@ -262,10 +277,12 @@ describe.each(everyKind())('protecting $name', (databases) => {
     const shape = await shapeOf(databases, other.uri)
     const config = {
       collections: { default: 'copy' as const },
-      from: live.uri,
-      targets: staging(other.uri, { collections: { pages: 'keep' } }),
+      databases: {
+        live: { read: live.uri },
+        ...staging(other.uri, { collections: { pages: 'keep' } }),
+      },
     }
-    const options = { ...elsewhere, confirm: databaseName(other.uri) }
+    const options = { ...elsewhere, confirm: 'staging' }
     const { said } = await runCopy(config, toStaging, options)
     expect(said.join('\n')).toMatch(/those links will be cleared/)
     expect(await shapeOf(databases, other.uri)).toEqual(shape)
@@ -311,8 +328,11 @@ describe.each(everyKind())('protecting $name', (databases) => {
     }
     await addTable('new-things')
     const before = await dump(other.uri)
-    const config = { collections: everything, from: live.uri, targets: staging(other.uri) }
-    const options = { ...elsewhere, confirm: databaseName(other.uri) }
+    const config = {
+      collections: everything,
+      databases: { live: { read: live.uri }, ...staging(other.uri) },
+    }
+    const options = { ...elsewhere, confirm: 'staging' }
     const { said } = await runCopy(config, toStaging, options)
     expect(said.join('\n')).toMatch(/removed until a migration adds them: new_things/)
     await expect(query(other.uri, 'SELECT * FROM new_things')).rejects.toThrow()
@@ -356,8 +376,7 @@ describe.each(everyKind())('protecting $name', (databases) => {
     await expect(
       runCopy({
         collections: everything,
-        from: 'mongodb://127.0.0.1:1/live',
-        targets: { local: { to: live.uri } },
+        databases: { live: { read: 'mongodb://127.0.0.1:1/live' }, local: { write: live.uri } },
       }),
     ).rejects.toThrow(/Both have to be the same kind/)
   })
@@ -376,9 +395,8 @@ describe.each(everyKind())('protecting $name', (databases) => {
     const laptop = await world.site(undefined, renamed)
     const config = {
       collections: { ...withoutPeople, 'activity-log': 'empty' as const },
-      from: live.uri,
+      databases: { live: { read: live.uri }, local: { write: laptop.uri } },
       globals: { analytics: 'empty' as const, default: 'copy' as const },
-      targets: { local: { to: laptop.uri } },
     }
     await runCopy({ ...config, names: { 'activity-log': 'audit', analytics: 'stats' } })
     const now = await laptop.read()

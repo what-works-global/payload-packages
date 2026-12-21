@@ -6,6 +6,7 @@ import { DbCopyError } from '../../errors.js'
 import { quote } from '../sql/names.js'
 import { brokenWhere, crossingLinks, isRequired, type Matching, type SqlPlan } from '../sql/plan.js'
 import {
+  batch,
   changingTables,
   clearBrokenLinks,
   type Link,
@@ -135,12 +136,10 @@ const move = async (
   from: string,
   to: string,
 ): Promise<void> => {
-  for (const name of tables) {
-    await client.query(`ALTER TABLE ${quote(from)}.${quote(name)} SET SCHEMA ${quote(to)}`)
-  }
-  for (const name of enums) {
-    await client.query(`ALTER TYPE ${quote(from)}.${quote(name)} SET SCHEMA ${quote(to)}`)
-  }
+  await batch(client, [
+    ...tables.map((name) => `ALTER TABLE ${quote(from)}.${quote(name)} SET SCHEMA ${quote(to)}`),
+    ...enums.map((name) => `ALTER TYPE ${quote(from)}.${quote(name)} SET SCHEMA ${quote(to)}`),
+  ])
 }
 
 type Grant = { canShare: boolean; column: null | string; what: string; who: string }
@@ -148,115 +147,165 @@ type Grant = { canShare: boolean; column: null | string; what: string; who: stri
 const GRANT = `CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS who,
   a.privilege_type AS what, a.is_grantable AS "canShare"`
 
-/** Who can use a table or a counter, apart from its owner. */
-const grantsOn = async (client: Client, name: string): Promise<Grant[]> =>
-  (
-    await client.query(
-      `SELECT ${GRANT}, NULL AS column FROM pg_class c, aclexplode(c.relacl) a
-       WHERE c.oid = $1::regclass AND a.grantee <> c.relowner
-       UNION ALL
-       SELECT ${GRANT}, quote_ident(t.attname) FROM pg_class c
+/** Who can use each table or counter named, apart from its owner, in one request. */
+const grantsOn = async (client: Client, names: string[]): Promise<Map<string, Grant[]>> => {
+  const found = new Map(names.map((name): [string, Grant[]] => [name, []]))
+  if (!names.length) {
+    return found
+  }
+  const { rows } = await client.query(
+    `SELECT r.name AS item, ${GRANT}, NULL AS column
+       FROM unnest($1::text[]) r(name) JOIN pg_class c ON c.oid = r.name::regclass, aclexplode(c.relacl) a
+       WHERE a.grantee <> c.relowner
+     UNION ALL
+     SELECT r.name, ${GRANT}, quote_ident(t.attname)
+       FROM unnest($1::text[]) r(name) JOIN pg_class c ON c.oid = r.name::regclass
        JOIN pg_attribute t ON t.attrelid = c.oid AND NOT t.attisdropped, aclexplode(t.attacl) a
-       WHERE c.oid = $1::regclass AND a.grantee <> c.relowner`,
-      [name],
-    )
-  ).rows as Grant[]
+       WHERE a.grantee <> c.relowner`,
+    [[...found.keys()]],
+  )
+  for (const { item, ...grant } of rows as ({ item: string } & Grant)[]) {
+    found.get(item)?.push(grant)
+  }
+  return found
+}
 
-/** Who new tables or counters in a schema are shared with, for one that replaces nothing. */
+/** Who new tables and counters in a schema are shared with, for ones that replace nothing. */
 const defaultGrants = async (
   client: Client,
   schema: string,
-  kind: 'SEQUENCE' | 'TABLE',
-): Promise<Grant[]> =>
-  (
-    await client.query(
-      `SELECT ${GRANT}, NULL AS column FROM pg_default_acl d, aclexplode(d.defaclacl) a
-       WHERE d.defaclnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1)
-         AND d.defaclrole = (SELECT oid FROM pg_roles WHERE rolname = current_user)
-         AND d.defaclobjtype = $2 AND a.grantee <> d.defaclrole`,
-      [schema, kind === 'TABLE' ? 'r' : 'S'],
-    )
-  ).rows as Grant[]
-
-const share = async (
-  client: Client,
-  kind: 'SEQUENCE' | 'TABLE',
-  name: string,
-  grants: Grant[],
-): Promise<void> => {
-  // A new one can come with default permissions that someone had taken away.
-  for (const who of new Set((await grantsOn(client, name)).map((grant) => grant.who))) {
-    await client.query(`REVOKE ALL ON ${kind} ${name} FROM ${who}`)
-  }
-  for (const { canShare, column, what, who } of grants) {
-    await client.query(
-      `GRANT ${what}${column ? ` (${column})` : ''} ON ${kind} ${name} TO ${who}${canShare ? ' WITH GRANT OPTION' : ''}`,
-    )
-  }
+): Promise<Record<'SEQUENCE' | 'TABLE', Grant[]>> => {
+  const { rows } = await client.query(
+    `SELECT d.defaclobjtype AS kind, ${GRANT}, NULL AS column FROM pg_default_acl d, aclexplode(d.defaclacl) a
+     WHERE d.defaclnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1)
+       AND d.defaclrole = (SELECT oid FROM pg_roles WHERE rolname = current_user)
+       AND d.defaclobjtype IN ('r', 'S') AND a.grantee <> d.defaclrole`,
+    [schema],
+  )
+  const of = (kind: string) =>
+    (rows as ({ kind: string } & Grant)[])
+      .filter((row) => row.kind === kind)
+      .map(({ kind: _, ...grant }) => grant)
+  return { SEQUENCE: of('S'), TABLE: of('r') }
 }
 
-/** The counter behind a column's automatic number, if it has one. */
-const counterOf = async (client: Client, table: string, column: string): Promise<null | string> => {
+/** The statements that give something exactly these permissions, and no others. */
+const share = (
+  kind: 'SEQUENCE' | 'TABLE',
+  name: string,
+  current: Grant[],
+  grants: Grant[],
+): string[] => [
+  // A new one can come with default permissions that someone had taken away.
+  ...[...new Set(current.map((grant) => grant.who))].map(
+    (who) => `REVOKE ALL ON ${kind} ${name} FROM ${who}`,
+  ),
+  ...grants.map(
+    ({ canShare, column, what, who }) =>
+      `GRANT ${what}${column ? ` (${column})` : ''} ON ${kind} ${name} TO ${who}${canShare ? ' WITH GRANT OPTION' : ''}`,
+  ),
+]
+
+/** The counter behind each column's automatic number, for each table named. */
+const countersOf = async (
+  client: Client,
+  tables: string[],
+): Promise<Map<string, Map<string, string>>> => {
+  const found = new Map(tables.map((name): [string, Map<string, string>] => [name, new Map()]))
+  if (!tables.length) {
+    return found
+  }
   const { rows } = await client.query(
-    `SELECT pg_get_serial_sequence($1, attname) AS name FROM pg_attribute
-     WHERE attrelid = $1::regclass AND attname = $2 AND NOT attisdropped`,
-    [table, column],
+    `SELECT r.name AS item, a.attname AS column, pg_get_serial_sequence(r.name, a.attname) AS counter
+     FROM unnest($1::text[]) r(name)
+     JOIN pg_attribute a ON a.attrelid = r.name::regclass AND a.attnum > 0 AND NOT a.attisdropped
+     WHERE pg_get_serial_sequence(r.name, a.attname) IS NOT NULL`,
+    [tables],
   )
-  return (rows[0] as { name: null | string } | undefined)?.name ?? null
+  for (const { column, counter, item } of rows as {
+    column: string
+    counter: string
+    item: string
+  }[]) {
+    found.get(item)?.set(column, counter)
+  }
+  return found
 }
 
 /**
- * Gives a new table and its counters the owner and permissions of the ones they replace, or
+ * Gives new tables and their counters the owner and permissions of the ones they replace, or
  * the schema's usual ones if they replace nothing. Without the counters' an app that doesn't
- * own its tables could change records but not add any.
+ * own its tables could change records but not add any. Everything is read in a few requests
+ * and changed in one, because a site can have thousands of these.
  */
 const keepPermissions = async (
   client: Client,
   schema: string,
-  table: PgTable,
-  replaces: boolean,
+  tables: { replaces: boolean; table: PgTable }[],
 ): Promise<void> => {
-  const now = `${quote(schema)}.${quote(table.name)}`
-  const before = `${quote(OLD_SCHEMA)}.${quote(table.name)}`
-  await share(
-    client,
-    'TABLE',
-    now,
-    replaces ? await grantsOn(client, before) : await defaultGrants(client, schema, 'TABLE'),
+  const now = (name: string) => `${quote(schema)}.${quote(name)}`
+  const before = (name: string) => `${quote(OLD_SCHEMA)}.${quote(name)}`
+  const replacing = tables.filter(({ replaces }) => replaces).map(({ table }) => table.name)
+  const counters = await countersOf(client, [
+    ...tables.map(({ table }) => now(table.name)),
+    ...replacing.map(before),
+  ])
+  const counterOf = (table: string, column: string) => counters.get(table)?.get(column) ?? null
+  const pairs = tables.flatMap(({ replaces, table }) =>
+    table.columns.flatMap(({ name: column }) => {
+      const counter = counterOf(now(table.name), column)
+      return counter
+        ? [{ counter, old: replaces ? counterOf(before(table.name), column) : null }]
+        : []
+    }),
   )
-  for (const { name: column } of table.columns) {
-    const counter = await counterOf(client, now, column)
-    if (counter) {
-      const old = replaces ? await counterOf(client, before, column) : null
-      await share(
-        client,
-        'SEQUENCE',
-        counter,
-        old ? await grantsOn(client, old) : await defaultGrants(client, schema, 'SEQUENCE'),
-      )
-    }
-  }
-  if (!replaces) {
-    return
-  }
-  const { rows } = await client.query(
-    `SELECT pg_get_userbyid(o.relowner) AS owner, o.relowner <> n.relowner AS "isOther",
+  const grants = await grantsOn(client, [
+    ...tables.map(({ table }) => now(table.name)),
+    ...replacing.map(before),
+    ...pairs.flatMap(({ counter, old }) => (old ? [counter, old] : [counter])),
+  ])
+  const usual = await defaultGrants(client, schema)
+  const grantsOf = (name: string) => grants.get(name) ?? []
+  const { rows: owners } = await client.query(
+    `SELECT p.now, pg_get_userbyid(o.relowner) AS owner, o.relowner <> n.relowner AS "isOther",
        o.relrowsecurity AND NOT n.relrowsecurity AS "needsSecurity"
-     FROM pg_class o, pg_class n WHERE o.oid = $1::regclass AND n.oid = $2::regclass`,
-    [before, now],
+     FROM unnest($1::text[], $2::text[]) p(now, before)
+     JOIN pg_class o ON o.oid = p.before::regclass JOIN pg_class n ON n.oid = p.now::regclass`,
+    [replacing.map(now), replacing.map(before)],
   )
-  const { isOther, needsSecurity, owner } = rows[0] as {
-    isOther: boolean
-    needsSecurity: boolean
-    owner: string
-  }
-  if (needsSecurity) {
-    await client.query(`ALTER TABLE ${now} ENABLE ROW LEVEL SECURITY`)
-  }
-  if (isOther) {
-    // Its counters go with it.
-    await client.query(`ALTER TABLE ${now} OWNER TO ${quote(owner)}`)
-  }
+  const ownerOf = new Map(
+    (owners as { isOther: boolean; needsSecurity: boolean; now: string; owner: string }[]).map(
+      (row) => [row.now, row],
+    ),
+  )
+
+  await batch(
+    client,
+    tables.flatMap(({ replaces, table }) => {
+      const name = now(table.name)
+      const counted = table.columns.flatMap(({ name: column }) => {
+        const counter = counterOf(name, column)
+        if (!counter) {
+          return []
+        }
+        const old = replaces ? counterOf(before(table.name), column) : null
+        return share('SEQUENCE', counter, grantsOf(counter), old ? grantsOf(old) : usual.SEQUENCE)
+      })
+      const owner = ownerOf.get(name)
+      return [
+        ...share(
+          'TABLE',
+          name,
+          grantsOf(name),
+          replaces ? grantsOf(before(table.name)) : usual.TABLE,
+        ),
+        ...counted,
+        ...(owner?.needsSecurity ? [`ALTER TABLE ${name} ENABLE ROW LEVEL SECURITY`] : []),
+        // Its counters go with it.
+        ...(owner?.isOther ? [`ALTER TABLE ${name} OWNER TO ${quote(owner.owner)}`] : []),
+      ]
+    }),
+  )
 }
 
 /**
@@ -316,17 +365,23 @@ export const swapIn = async ({
       table: table.name,
     }),
   )
-  for (const { key, table } of links) {
-    await client.query(
-      `ALTER TABLE ${quote(schema)}.${quote(table)} DROP CONSTRAINT ${quote(key.name)}`,
-    )
-  }
+  await batch(
+    client,
+    links.map(
+      ({ key, table }) =>
+        `ALTER TABLE ${quote(schema)}.${quote(table)} DROP CONSTRAINT ${quote(key.name)}`,
+    ),
+  )
   await move(client, moved, schema, OLD_SCHEMA)
   await move(client, created, NEW_SCHEMA, schema)
-  for (const name of tables) {
-    const table = sourceCatalog.tables.get(name) as PgTable
-    await keepPermissions(client, schema, table, movedTables.includes(name))
-  }
+  await keepPermissions(
+    client,
+    schema,
+    tables.map((name) => ({
+      replaces: movedTables.includes(name),
+      table: sourceCatalog.tables.get(name) as PgTable,
+    })),
+  )
 
   // Copied records that link to tables that stayed. Those could have changed since the
   // copied ones were loaded, so they're checked again here.
@@ -435,11 +490,13 @@ const addLinks = async (
   schema: string,
   links: { key: PgTable['foreignKeys'][number]; table: string }[],
 ): Promise<void> => {
-  for (const { key, table } of links) {
-    await client.query(
-      `ALTER TABLE ${quote(schema)}.${quote(table)} ADD CONSTRAINT ${quote(key.name)} ${key.definition}`,
-    )
-  }
+  await batch(
+    client,
+    links.map(
+      ({ key, table }) =>
+        `ALTER TABLE ${quote(schema)}.${quote(table)} ADD CONSTRAINT ${quote(key.name)} ${key.definition}`,
+    ),
+  )
 }
 
 /** Undoes the last swap. Like the swap, it runs in a transaction its caller commits. */
@@ -452,9 +509,12 @@ export const undo = async (client: Client): Promise<void> => {
   const at = (name: string) => `${quote(schema)}.${quote(name)}`
   const current = await tablesIn(client, schema)
   await client.query(`SET LOCAL search_path TO ${quote(schema)}`)
-  for (const { key, table } of links) {
-    await client.query(`ALTER TABLE ${at(table)} DROP CONSTRAINT IF EXISTS ${quote(key.name)}`)
-  }
+  await batch(
+    client,
+    links.map(
+      ({ key, table }) => `ALTER TABLE ${at(table)} DROP CONSTRAINT IF EXISTS ${quote(key.name)}`,
+    ),
+  )
   // Kept records can have been linked to something the copy brought. This has to come while
   // both versions are here to compare.
   await clearBrokenLinks({
@@ -477,9 +537,10 @@ export const undo = async (client: Client): Promise<void> => {
   if (gone.length) {
     await client.query(`DROP TABLE ${gone.map(at).join(', ')}`)
   }
-  for (const name of await unusedEnums(client, schema, stay.enums)) {
-    await client.query(`DROP TYPE ${at(name)}`)
-  }
+  await batch(
+    client,
+    (await unusedEnums(client, schema, stay.enums)).map((name) => `DROP TYPE ${at(name)}`),
+  )
   await move(client, moved, OLD_SCHEMA, schema)
 
   const back = await tablesIn(client, schema)
