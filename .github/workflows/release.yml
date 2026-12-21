@@ -31,9 +31,17 @@ jobs:
         # ("Cannot find module 'sigstore'") — https://github.com/npm/cli/issues/9722
         run: npm install -g npm@11
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build
       - run: pnpm check:publish-config
-      - run: pnpm check:exports
+      # Only the packages whose local version isn't on npm yet get published
+      # (that's `changeset publish`'s own rule), so build and check just those.
+      # On an ordinary push to main nothing is unpublished and this is skipped.
+      - name: Resolve packages to publish
+        id: resolve
+        run: node scripts/resolve-release-packages.mjs
+      - if: steps.resolve.outputs.hasWork == 'true'
+        run: pnpm ${{ steps.resolve.outputs.filterArgs }} build
+      - if: steps.resolve.outputs.hasWork == 'true'
+        run: pnpm ${{ steps.resolve.outputs.filterArgs }} check:exports
       - name: Compute release PR title
         id: pr-title
         run: |
