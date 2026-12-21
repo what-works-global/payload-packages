@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import type { Inventory } from '../src/engines/mongo/plan.js'
 import type { LooseConfig } from '../src/types.js'
 
 import { environmentFor } from '../src/after.js'
-import { checkConfig, resolveRun } from '../src/config.js'
+import { checkConfig, describeDatabases, resolveRun } from '../src/config.js'
 import { describe as describeAny, redact } from '../src/engines/index.js'
 import { buildPlan } from '../src/engines/mongo/plan.js'
 import { pluralize } from '../src/engines/mongo/pluralize.js'
@@ -155,7 +155,7 @@ describe('Postgres and SQLite addresses', () => {
     )
   })
 
-  it('gives `after` no way back to the live database', () => {
+  it('gives `after` no way back to the source', () => {
     const target = 'postgres://me@localhost/dev'
     const environment = environmentFor(
       {
@@ -168,7 +168,7 @@ describe('Postgres and SQLite addresses', () => {
         POSTGRES_HOST: 'db.abcdefgh.supabase.co',
         SITE_URL: 'https://client.test',
       },
-      { from: direct, target },
+      { source: direct, target },
     )
     expect(environment).toEqual({
       ANOTHER_KIND: 'mongodb://x@elsewhere/y',
@@ -193,7 +193,7 @@ describe('Postgres and SQLite addresses', () => {
           HTTP_DATABASE_URL: 'https://site-org.turso.io',
           SITE_URL: 'https://client.test',
         },
-        { from, target },
+        { source: from, target },
       ),
     ).toEqual({
       DATABASE_URL: target,
@@ -257,61 +257,370 @@ describe('telling databases apart', () => {
 })
 
 describe('config', () => {
+  const live = 'mongodb+srv://reader:secret@live.test/site'
   const config: LooseConfig = {
     collections: { pages: 'copy', users: 'empty' },
-    from: 'mongodb+srv://u:p@live.test/site',
-    targets: {
-      banana: { globals: { analytics: 'keep' }, to: 'mongodb+srv://u:p@banana.test/site' },
-      empty: { to: '' },
-      laptop: { collections: { users: 'keep' }, to: 'mongodb://localhost/site' },
+    databases: {
+      banana: {
+        address: 'mongodb+srv://banana.test/site',
+        globals: { analytics: 'keep' },
+        read: 'mongodb+srv://reader:secret@banana.test/site',
+        write: 'mongodb+srv://writer:secret@banana.test/site',
+      },
+      empty: { address: 'mongodb+srv://empty.test/site', write: '' },
+      laptop: { collections: { users: 'keep' }, write: 'mongodb://localhost/site' },
+      live: { address: 'mongodb+srv://live.test/site', read: { hint: 'the vault', uri: live } },
     },
   }
 
-  it('takes any name, and adds a target’s own rules to the usual ones', () => {
-    expect(resolveRun(config, { targetName: 'banana' })).toMatchObject({
+  it('takes any name, and adds a target’s own rules to the usual ones', async () => {
+    expect(await resolveRun(config, { from: 'live', to: 'banana' })).toMatchObject({
       collections: { pages: 'copy', users: 'empty' },
       globals: { analytics: 'keep', default: 'copy' },
-      source: config.from,
-      target: config.targets.banana.to,
+      source: live,
+      sourceHint: 'the vault',
+      sourceName: 'live',
+      target: 'mongodb+srv://writer:secret@banana.test/site',
+      targetName: 'banana',
     })
-    expect(resolveRun(config, {})).toMatchObject({
+    expect(await resolveRun(config, { from: 'live' })).toMatchObject({
       collections: { pages: 'copy', users: 'keep' },
       globals: undefined,
       targetName: 'laptop',
     })
-    expect(resolveRun(config, { fromTarget: 'banana', targetName: 'laptop' })).toMatchObject({
-      from: config.from,
-      source: config.targets.banana.to,
-      sourceName: 'banana',
+    expect(await resolveRun(config, { from: 'banana', to: 'laptop' })).toMatchObject({
+      pinned: [
+        'mongodb+srv://banana.test/site',
+        'mongodb+srv://empty.test/site',
+        'mongodb+srv://live.test/site',
+      ],
+      source: 'mongodb+srv://reader:secret@banana.test/site',
+    })
+    expect(await resolveRun(config, { isRestore: true, to: 'banana' })).toMatchObject({
+      source: undefined,
+      targetName: 'banana',
     })
   })
 
-  it('explains what it can’t do', () => {
-    const resolve =
-      (typed: object, more: object = {}) =>
-      () =>
-        resolveRun({ ...config, ...more }, typed)
-    expect(resolve({ targetName: 'production' })).toThrow(
-      `There's no target called "production". The config has "banana", "empty", "laptop".`,
-    )
-    expect(resolve({ targetName: 'toString' })).toThrow(/no target/)
-    expect(resolve({ targetName: 'empty' })).toThrow(/no connection string/)
-    expect(resolve({ fromTarget: 'laptop', targetName: 'laptop' })).toThrow(/itself/)
-    expect(resolve({ fromTarget: 'banana', targetName: 'laptop' }, { from: undefined })).toThrow(
-      /`from` is empty/,
-    )
-    expect(resolve({}, { targets: { banana: config.targets.banana } })).toThrow(/Say where/)
+  it('merges table rules for a target, and leaves unlisted tables alone', async () => {
+    const withTables = {
+      ...config,
+      databases: {
+        ...config.databases,
+        laptop: { ...config.databases.laptop, tables: { b: 'empty' } },
+      },
+      tables: { a: 'copy', b: 'copy' },
+    } as LooseConfig
+    expect((await resolveRun(withTables, { from: 'live' })).tables).toEqual({
+      a: 'copy',
+      b: 'empty',
+    })
+    expect((await resolveRun(config, { from: 'live' })).tables).toBeUndefined()
   })
 
-  it('checks rules that TypeScript didn’t', () => {
+  it('only fetches the logins a run uses', async () => {
+    const fetched = { production: vi.fn(() => live), staging: vi.fn(() => Promise.resolve(live)) }
+    const lazy: LooseConfig = {
+      collections: { default: 'empty' },
+      databases: {
+        local: { write: 'mongodb://127.0.0.1/site' },
+        production: { address: 'mongodb+srv://live.test/site', read: fetched.production },
+        staging: { address: 'mongodb+srv://live.test/site', read: { uri: fetched.staging } },
+      },
+    }
+    describeDatabases(lazy)
+    await expect(resolveRun(lazy, {})).rejects.toThrow(/--from/)
+    await resolveRun(lazy, { from: 'staging' })
+    expect(fetched.staging).toHaveBeenCalledOnce()
+    expect(fetched.production).not.toHaveBeenCalled()
+  })
+
+  it('explains what it can’t do', async () => {
+    const resolve = (typed: object, more: object = {}) =>
+      resolveRun({ ...config, ...more } as LooseConfig, typed)
+    await expect(resolve({ from: 'live', to: 'production' })).rejects.toThrow(
+      `There's no database called "production". The config has "banana", "empty", "laptop", "live".`,
+    )
+    await expect(resolve({ from: 'live', to: 'toString' })).rejects.toThrow(/no database/)
+    await expect(resolve({ from: 'live', to: 'live' })).rejects.toThrow(/itself/)
+    await expect(resolve({ from: 'banana', to: 'live' })).rejects.toThrow(/no `write` login/)
+    await expect(resolve({ from: 'laptop', to: 'banana' })).rejects.toThrow(/no `read` login/)
+    await expect(resolve({ from: 'live', to: 'empty' })).rejects.toThrow(
+      /"empty" has no login to write it here/,
+    )
+    await expect(resolve({})).rejects.toThrow(/Say where to copy from/)
+    await expect(resolve({ from: 'live', isRestore: true, to: 'banana' })).rejects.toThrow(
+      /Leave out --from/,
+    )
+    await expect(
+      resolve({ from: 'live' }, { databases: { live: config.databases.live } }),
+    ).rejects.toThrow(/Say where to copy to/)
+    const failing = { read: () => Promise.reject(new Error('mongodb://u:hunter2@x/y is locked')) }
+    await expect(
+      resolve({ from: 'vault' }, { databases: { ...config.databases, vault: failing } }),
+    ).rejects.toThrow(/Couldn't get the login to read "vault": mongodb:\/\/\*\*\*@x\/y is locked$/)
+  })
+
+  it('refuses a login that points away from its address, before connecting', async () => {
+    const pinned = (write: string, address = 'mongodb+srv://cluster.test/staging') =>
+      resolveRun(
+        {
+          collections: { default: 'empty' },
+          databases: { live: { read: live }, staging: { address, write } },
+        },
+        { from: 'live', to: 'staging' },
+      )
+    await expect(
+      pinned('mongodb+srv://w:p@CLUSTER.test/staging?retryWrites=true'),
+    ).resolves.toBeDefined()
+    // The same cluster, but production's database.
+    await expect(pinned('mongodb+srv://w:p@cluster.test/production')).rejects.toThrow(
+      'The login for "staging" points at cluster.test/production, but its `address` is cluster.test/staging. Nothing was changed.',
+    )
+    // The same database by its servers, which can't be told from the address alone.
+    await expect(
+      pinned('mongodb://w:p@shard-00.cluster.test:27017,shard-01.cluster.test:27017/staging'),
+    ).rejects.toThrow(/points at/)
+    await expect(pinned('postgres://w:p@cluster.test/staging')).rejects.toThrow(/points at/)
+    // Supabase: one project, by its pooler or directly, and not another project.
+    const supabase = 'postgres://postgres.abcdefgh@aws-0-eu-west-1.pooler.supabase.com/postgres'
+    await expect(
+      pinned(
+        'postgres://readonly.abcdefgh:p@aws-0-eu-west-1.pooler.supabase.com:5432/postgres',
+        supabase,
+      ),
+    ).resolves.toBeDefined()
+    await expect(
+      pinned('postgres://postgres:p@db.abcdefgh.supabase.co/postgres', supabase),
+    ).resolves.toBeDefined()
+    await expect(
+      pinned(
+        'postgres://postgres.zyxwvuts:p@aws-0-eu-west-1.pooler.supabase.com/postgres',
+        supabase,
+      ),
+    ).rejects.toThrow(/points at/)
+    // Somewhere else without an address.
+    await expect(
+      resolveRun(
+        {
+          collections: { default: 'empty' },
+          databases: {
+            live: { read: live },
+            staging: { write: 'mongodb+srv://w:p@cluster.test/staging' },
+          },
+        },
+        { from: 'live', to: 'staging' },
+      ),
+    ).rejects.toThrow(/isn't on this computer \(cluster.test\/staging\), so it needs an `address`/)
+    // A source is held to its address too.
+    await expect(
+      resolveRun(
+        {
+          collections: { default: 'empty' },
+          databases: {
+            live: {
+              address: 'mongodb+srv://live.test/site',
+              read: 'mongodb+srv://r:p@other.test/site',
+            },
+            local: { write: 'mongodb://localhost/site' },
+          },
+        },
+        { from: 'live' },
+      ),
+    ).rejects.toThrow(/The login for "live" points at other.test\/site/)
+  })
+
+  it('holds every form of address to its pin, and fails closed', async () => {
+    const run = (write: string, address: string) =>
+      resolveRun(
+        {
+          collections: { default: 'empty' },
+          databases: { live: { read: live }, staging: { address, write } },
+        },
+        { from: 'live', to: 'staging' },
+      )
+    const seedList = 'mongodb://a.example.test:27017,b.example.test:27017/staging'
+    // Every server the login names has to be one the address names.
+    await expect(
+      run('mongodb://w:p@b.example.test,a.example.test/staging', seedList),
+    ).resolves.toBeDefined()
+    await expect(
+      run('mongodb://w:p@evil.example.test:27017,a.example.test:27017/staging', seedList),
+    ).rejects.toThrow(/points at/)
+    // Found through DNS, or not: the two aren't the same promise.
+    await expect(
+      run('mongodb+srv://w:p@a.example.test/staging', 'mongodb://a.example.test/staging'),
+    ).rejects.toThrow(/points at/)
+    await expect(
+      run('MONGODB+SRV://w:p@C0.example.test/staging', 'mongodb+srv://c0.example.test/staging'),
+    ).resolves.toBeDefined()
+    // Supabase: the project has to be known, and told only one way.
+    const pooler = 'aws-0-eu-west-1.pooler.supabase.com'
+    const pin = `postgres://postgres.abcdefgh@${pooler}/postgres`
+    await expect(
+      run(`postgres://postgres:p@${pooler}:5432/postgres?options=reference%3Dabcdefgh`, pin),
+    ).resolves.toBeDefined()
+    await expect(
+      run(`postgres://postgres.abcdefgh:p@${pooler}/postgres?options=reference%3Dzyxwvuts`, pin),
+    ).rejects.toThrow(/points at/)
+    await expect(run(`postgres://postgres:p@${pooler}/postgres`, pin)).rejects.toThrow(/points at/)
+  })
+
+  it('names the Supabase project behind a pooler, which is shared', async () => {
+    const pooler = 'aws-0-eu-west-1.pooler.supabase.com'
+    expect(postgres.describe(`postgres://postgres.abcdefgh:p@${pooler}:6543/postgres`)).toBe(
+      `${pooler}:6543/postgres (project abcdefgh)`,
+    )
+    await expect(
+      resolveRun(
+        {
+          collections: { default: 'empty' },
+          databases: {
+            live: { read: live },
+            staging: {
+              address: `postgres://postgres.abcdefgh@${pooler}/postgres`,
+              write: `postgres://postgres.zyxwvuts:p@${pooler}/postgres`,
+            },
+          },
+        },
+        { from: 'live', to: 'staging' },
+      ),
+    ).rejects.toThrow(
+      `points at ${pooler}/postgres (project zyxwvuts), but its \`address\` is ${pooler}/postgres (project abcdefgh)`,
+    )
+  })
+
+  it('refuses an address that can’t say which database it is', () => {
+    const check = (address: string) => () =>
+      checkConfig({ collections: { default: 'empty' }, databases: { x: { address, read: '' } } })
+    expect(check('postgres://aws-0-eu-west-1.pooler.supabase.com/postgres')).toThrow(
+      /doesn't say exactly which database/,
+    )
+    expect(check('postgres://localhost')).toThrow(/The `address` of "x": .*which database/)
+    expect(
+      check('postgres://postgres.abcdefgh@aws-0-eu-west-1.pooler.supabase.com/postgres'),
+    ).not.toThrow()
+  })
+
+  it('names the database whose login is wrong, and lists the rest anyway', async () => {
+    const broken: LooseConfig = {
+      ...config,
+      databases: { ...config.databases, other: { write: 'postgres://localhost' } },
+    }
+    expect(describeDatabases(broken)).toContain('(the default target)')
+    await expect(resolveRun(broken, { from: 'live' })).resolves.toMatchObject({
+      targetName: 'laptop',
+    })
+    await expect(resolveRun(broken, { from: 'live', to: 'other' })).rejects.toThrow(
+      /^The login to write "other": .*which database/,
+    )
+  })
+
+  it('takes logins from functions, and never makes one the default', async () => {
+    const local = vi.fn(() => 'mongodb://127.0.0.1/site')
+    const withFunction: LooseConfig = {
+      collections: { default: 'empty' },
+      databases: { live: { read: live }, local: { write: local } },
+    }
+    await expect(resolveRun(withFunction, { from: 'live' })).rejects.toThrow(/has none/)
+    expect(local).not.toHaveBeenCalled()
+    await expect(resolveRun(withFunction, { from: 'live', to: 'local' })).resolves.toMatchObject({
+      target: 'mongodb://127.0.0.1/site',
+    })
+    const giving = (value: unknown) =>
+      resolveRun(
+        {
+          ...withFunction,
+          databases: {
+            live: { read: () => value as string },
+            local: { write: 'mongodb://127.0.0.1/site' },
+          },
+        },
+        { from: 'live' },
+      )
+    await expect(giving(undefined)).rejects.toThrow(/"live" has no login to read it here/)
+    await expect(giving(42)).rejects.toThrow(/gave something that isn't text/)
+    await expect(
+      resolveRun(
+        {
+          ...withFunction,
+          databases: {
+            live: {
+              read: () => {
+                // eslint-disable-next-line @typescript-eslint/only-throw-error -- what a careless one does
+                throw null
+              },
+            },
+            local: { write: 'mongodb://127.0.0.1/site' },
+          },
+        },
+        { from: 'live' },
+      ),
+    ).rejects.toThrow(`Couldn't get the login to read "live": null`)
+  })
+
+  it('needs an address to undo a copy somewhere else, as it does to copy there', async () => {
+    await expect(
+      resolveRun(
+        {
+          collections: { default: 'empty' },
+          databases: { staging: { write: 'mongodb+srv://w:p@cluster.test/staging' } },
+        },
+        { isRestore: true, to: 'staging' },
+      ),
+    ).rejects.toThrow(/needs an `address`/)
+  })
+
+  it('keeps `after` off other databases, and leaves the target’s own server alone', async () => {
+    const run = await resolveRun(config, { from: 'live', to: 'banana' })
+    expect(run.pinned).toEqual(['mongodb+srv://empty.test/site', 'mongodb+srv://live.test/site'])
+    expect(
+      environmentFor(
+        { BANANA_HOST: 'banana.test', LIVE_HOST: 'live.test' },
+        { hosts: [], pinned: run.pinned, source: run.source, target: run.target },
+      ),
+    ).toEqual({ BANANA_HOST: 'banana.test', LIVE_HOST: '' })
+  })
+
+  it('lists the databases without fetching a login', () => {
+    expect(describeDatabases(config)).toBe(
+      [
+        'The databases in the config:',
+        '',
+        '  banana  read, write  banana.test/site',
+        '  empty   write        empty.test/site',
+        '  laptop  write        localhost/site  (the default target)',
+        '  live    read         live.test/site',
+        '                       read: the vault',
+        '',
+        'Copy with: db-copy --from <name> [--to <name>]',
+      ].join('\n'),
+    )
+  })
+
+  it('checks what TypeScript didn’t', () => {
     const check = (more: object) => () => checkConfig({ ...config, ...more })
     expect(check({ collections: { default: 'copy' } })).toThrow(/can't default to 'copy'/)
     expect(check({ collections: { pages: 'cpoy' } })).toThrow(/collections.pages is "cpoy"/)
     expect(check({ collections: { 'payload-migrations': 'keep' } })).toThrow(/handled for you/)
     expect(check({ globals: 'sometimes' })).toThrow(/globals/)
-    expect(check({ targets: { x: { collections: { default: 'copy' }, to: '' } } })).toThrow(
-      /targets.x.collections/,
+    expect(check({ databases: { x: { collections: { default: 'copy' }, write: '' } } })).toThrow(
+      /databases.x.collections/,
     )
+    expect(check({ databases: { x: { tables: { a: 'maybe' }, write: '' } } })).toThrow(
+      /databases.x.tables.a/,
+    )
+    expect(check({ databases: { x: { address: 'mongodb://x' } } })).toThrow(/needs a `read` login/)
+    expect(check({ databases: { x: { read: 42 } } })).toThrow(/databases.x.read must be/)
+    expect(check({ databases: { x: { read: { hint: 'h' } } } })).toThrow(/without `uri`/)
+    expect(check({ databases: { x: { address: 'ftp://x.test/a', read: '' } } })).toThrow(
+      /`address` of "x" isn't/,
+    )
+    expect(
+      check({ databases: { x: { address: 'mongodb+srv://u:hunter2@x.test/a', read: '' } } }),
+    ).toThrow(/has a password or token in it/)
+    expect(check({ databases: {} })).toThrow(/`databases` is empty/)
+    expect(() => checkConfig({ collections: {}, from: 'x', targets: {} })).toThrow(/0.1's `from`/)
     expect(() => checkConfig({})).toThrow(/needs/)
   })
 
@@ -325,14 +634,24 @@ describe('config', () => {
       }
       globals: { analytics: object; header: object }
     }
-    const base = { from: '', targets: {} }
+    const base = { databases: {} }
     defineConfig<Config>({ ...base, collections: { pages: 'copy', users: 'empty' } })
     defineConfig<Config>({ ...base, collections: { default: 'keep', pages: 'copy' } })
     defineConfig<Config>({
       ...base,
       collections: { pages: 'copy', 'payload-kv': 'keep', users: 'empty' },
+      databases: {
+        local: { write: process.env.DATABASE_URI },
+        production: { read: () => Promise.resolve('mongodb://x/y') },
+        staging: {
+          address: 'mongodb+srv://x.test/staging',
+          collections: { users: 'keep' },
+          globals: { header: 'keep' },
+          read: { hint: 'a vault', uri: () => undefined },
+          write: { uri: 'mongodb+srv://w:p@x.test/staging' },
+        },
+      },
       globals: { analytics: 'keep', default: 'copy' },
-      targets: { x: { collections: { users: 'keep' }, globals: { header: 'keep' }, to: '' } },
     })
     // @ts-expect-error -- users has no rule
     defineConfig<Config>({ ...base, collections: { pages: 'copy' } })
@@ -344,10 +663,9 @@ describe('config', () => {
     // @ts-expect-error -- header has no rule
     defineConfig<Config>({ ...base, collections, globals: { analytics: 'keep' } })
     defineConfig<Config>({
-      ...base,
       collections,
       // @ts-expect-error -- misspelled
-      targets: { x: { collections: { usres: 'keep' }, to: '' } },
+      databases: { x: { collections: { usres: 'keep' }, write: '' } },
     })
   })
 })

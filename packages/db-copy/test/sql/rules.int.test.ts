@@ -8,7 +8,7 @@ import type { LooseConfig } from '../../src/types.js'
 import { script } from '../mongo/world.js'
 import { startPayload } from '../shared/payload.js'
 import { everyKind } from './databases.js'
-import { databaseName, elsewhere, runCopy, runRestore, startWorld, type World } from './world.js'
+import { elsewhere, runCopy, runRestore, startWorld, type World } from './world.js'
 
 const everything: LooseConfig['collections'] = { default: 'copy' }
 const people = { twoFactors: 'keep', users: 'keep' } as const
@@ -21,14 +21,21 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
   afterAll(() => world?.stop())
 
   const { dump, query } = databases
-  const toStaging = { targetName: 'staging' }
-  const sure = (uri: string) => ({ ...elsewhere, confirm: databaseName(uri) })
+  const toStaging = { from: 'live', to: 'staging' }
+  const sure = { ...elsewhere, confirm: 'staging' }
   const toward = (
     from: string,
     to: string,
     collections: LooseConfig['collections'] = everything,
     more: object = {},
-  ): LooseConfig => ({ collections, from, targets: { staging: { to, ...more } } })
+  ): LooseConfig => ({
+    collections,
+    databases: { live: { read: from }, staging: { write: to, ...more } },
+  })
+  const toLaptop = (from: string, to: string, more: object = {}): LooseConfig => ({
+    collections: everything,
+    databases: { live: { read: from }, local: { write: to, ...more } },
+  })
   const withPayload = async <T>(uri: string, work: (payload: Payload) => Promise<T>) => {
     const payload = await startPayload(databases.adapter(uri, false))
     try {
@@ -44,17 +51,17 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
     const live = await world.site('live')
     const other = await world.site('staging')
     const config = toward(live.uri, other.uri)
-    await runCopy(config, toStaging, sure(other.uri))
+    await runCopy(config, toStaging, sure)
     const before = await dump(other.uri)
-    const { said } = await runRestore(config, toStaging, { ...sure(other.uri), dryRun: true })
+    const { said } = await runRestore(config, toStaging, { ...sure, dryRun: true })
     expect(said.join('\n')).toMatch(/puts back \d+ tables[\s\S]*dry run, so nothing was changed/)
     expect(await dump(other.uri)).toEqual(before)
   })
 
-  it('holds nothing on the live database while it waits for an answer', async () => {
+  it('holds nothing on the source while it waits for an answer', async () => {
     const live = await world.site('live')
     const laptop = await world.site('laptop')
-    const person = script([databaseName(laptop.uri)])
+    const person = script(['local'])
     const { ask } = person.terminal
     let saved: unknown
     person.terminal.ask = async (question) => {
@@ -66,7 +73,7 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
       saved = await query(live.uri, `SELECT ip FROM activity_log WHERE ip LIKE 'saved%'`)
       return ask!(question)
     }
-    const config = { ...toward(live.uri, ''), targets: { local: { to: laptop.uri } } }
+    const config = toLaptop(live.uri, laptop.uri)
     await runCopy(config, undefined, { yes: false }, person)
     expect(saved).toEqual([{ ip: 'saved while asking' }])
     // And what was saved in the meantime is copied.
@@ -78,7 +85,7 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
   it('stops if the plan is no longer what was agreed to', async () => {
     const live = await world.site('live')
     const other = await world.site('staging')
-    const person = script([databaseName(other.uri)])
+    const person = script(['staging'])
     const { ask } = person.terminal
     person.terminal.ask = async (question) => {
       await query(other.uri, 'CREATE TABLE made_meanwhile (id integer PRIMARY KEY)')
@@ -102,7 +109,7 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
       const { said } = await runCopy(
         toward(live.uri, other.uri, everything, { collections: people }),
         toStaging,
-        sure(other.uri),
+        sure,
       )
       const now = await other.read(false)
       // Staging's user had staging's first role. Live's first role is another one.
@@ -113,14 +120,14 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
       expect(now.pages.every(({ createdBy }) => createdBy === null)).toBe(true)
       expect(said.join('\n')).toContain('  pages to users')
 
-      await runRestore(toward(live.uri, other.uri), toStaging, sure(other.uri))
+      await runRestore(toward(live.uri, other.uri), toStaging, sure)
       expect(await other.read(false)).toEqual(other.contents)
     })
 
     it('keeps a link when it’s the same record in both', async () => {
       const live = await world.site('live')
       const other = await world.site('staging')
-      const options = sure(other.uri)
+      const options = sure
       // Staging starts as a copy of everything, then gets a user of its own.
       await runCopy(toward(live.uri, other.uri), toStaging, options)
       const own = await create(other.uri, 'users', {
@@ -147,7 +154,7 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
         runCopy(
           toward(live.uri, other.uri, everything, { collections: { users: 'keep' } }),
           toStaging,
-          sure(other.uri),
+          sure,
         ),
       ).rejects.toThrow(/"two_factors" needs its "users", which is different there/)
       expect(await dump(other.uri)).toEqual(before)
@@ -157,7 +164,7 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
   it('doesn’t undo a link that has been set again since', async () => {
     const live = await world.site('live')
     const other = await world.site('staging')
-    const options = sure(other.uri)
+    const options = sure
     const author = async () =>
       Number(
         (await query(other.uri, 'SELECT created_by_id FROM pages WHERE id = 2'))[0].created_by_id,
@@ -192,12 +199,12 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
       )
     const before = await links()
     const config = toward(live.uri, other.uri, everything, { collections: { pages: 'keep' } })
-    await runCopy(config, toStaging, sure(other.uri))
+    await runCopy(config, toStaging, sure)
     expect(await links()).toEqual([
       [1, null, null],
       [2, null, null],
     ])
-    await runRestore(config, toStaging, sure(other.uri))
+    await runRestore(config, toStaging, sure)
     expect(await links()).toEqual(before)
   })
 
@@ -205,12 +212,12 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
     const live = await world.site('live')
     const other = await world.site('staging')
     const config = toward(live.uri, other.uri, everything, { collections: people })
-    await runCopy(config, toStaging, sure(other.uri))
+    await runCopy(config, toStaging, sure)
     await query(other.uri, 'DELETE FROM two_factors')
     await query(other.uri, 'DELETE FROM users_rels')
     await query(other.uri, 'DELETE FROM users_sessions')
     await query(other.uri, 'DELETE FROM users')
-    await runRestore(config, toStaging, sure(other.uri))
+    await runRestore(config, toStaging, sure)
     const now = await other.read(false)
     expect(now.users).toEqual([])
     expect(now.roles).toEqual(other.contents!.roles)
@@ -235,17 +242,17 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
       users: 'copy',
     } as const
     const config = toward(live.uri, other.uri, rules)
-    await expect(runCopy(config, toStaging, sure(other.uri))).rejects.toThrow(
+    await expect(runCopy(config, toStaging, sure)).rejects.toThrow(
       /"activity-log" has the rule 'keep'.*audit[\s\S]*names: \{ 'activity-log': 'audit' \}/,
     )
-    await runCopy({ ...config, names: { 'activity-log': 'audit' } }, toStaging, sure(other.uri))
+    await runCopy({ ...config, names: { 'activity-log': 'audit' } }, toStaging, sure)
     expect(await query(other.uri, 'SELECT ip FROM audit')).toEqual([{ ip: '203.0.113.1' }])
 
     // A new collection that nobody has yet is fine, but worth saying.
     const { said } = await runCopy(
       toward(live.uri, other.uri, { ...everything, 'brand-new': 'empty' }),
       toStaging,
-      sure(other.uri),
+      sure,
     )
     expect(said.join('\n')).toMatch(/neither database has them: brand-new/)
   })
@@ -259,19 +266,19 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
     )
     const config = toward(live.uri, other.uri, everything, { collections: people })
     const before = await dump(other.uri)
-    await expect(runCopy(config, toStaging, sure(other.uri))).rejects.toThrow(
+    await expect(runCopy(config, toStaging, sure)).rejects.toThrow(
       /different migrations[\s\S]*20260101_new/,
     )
     expect(await dump(other.uri)).toEqual(before)
-    await runCopy(config, toStaging, { ...sure(other.uri), acceptMigrations: ['20260101_new'] })
+    await runCopy(config, toStaging, { ...sure, acceptMigrations: ['20260101_new'] })
     expect((await other.read(false)).users).toHaveLength(1)
   })
 
   it('leaves nothing of the old data on this computer', async () => {
     const live = await world.site('live')
     const laptop = await world.site('laptop')
-    const config = { ...toward(live.uri, ''), targets: { local: { to: laptop.uri } } }
-    await runCopy(config, undefined, { confirm: databaseName(laptop.uri) })
+    const config = toLaptop(live.uri, laptop.uri)
+    await runCopy(config, undefined, { confirm: 'local' })
     expect(JSON.stringify(await dump(laptop.uri))).not.toContain('laptop@example.test')
     expect(JSON.stringify(await dump(laptop.uri))).not.toContain('laptop home')
     await expect(runRestore(config)).rejects.toThrow(/no copy to undo/)
@@ -280,35 +287,32 @@ describe.each(everyKind())('keeping the right things on $name', (databases) => {
   it('asks even with --yes when kept records will lose links', async () => {
     const live = await world.site('live')
     const laptop = await world.site()
-    const targets = { local: { collections: people, to: laptop.uri } }
-    await runCopy({ ...toward(live.uri, ''), targets: { local: { to: laptop.uri } } })
+    await runCopy(toLaptop(live.uri, laptop.uri))
     await create(laptop.uri, 'users', { email: 'me@example.test', password: 'test-password' })
     const role = await create(laptop.uri, 'roles', { name: 'mine' })
     await withPayload(laptop.uri, (payload) =>
       payload.update({ id: 1, collection: 'users', data: { roles: [role.id] } } as never),
     )
-    const config = { ...toward(live.uri, ''), targets }
+    const config = toLaptop(live.uri, laptop.uri, { collections: people })
     await expect(runCopy(config)).rejects.toThrow(/Add --confirm/)
-    await runCopy(config, undefined, { confirm: databaseName(laptop.uri) })
+    await runCopy(config, undefined, { confirm: 'local' })
   })
 
-  it('refuses to copy a target onto itself', async () => {
-    const live = await world.site('live')
+  it('refuses to copy a database onto itself', async () => {
     const other = await world.site('staging')
     const config: LooseConfig = {
       collections: everything,
-      from: live.uri,
-      targets: { again: { to: other.uri }, staging: { to: other.uri } },
+      databases: { again: { read: other.uri }, staging: { write: other.uri } },
     }
-    await expect(
-      runCopy(config, { fromTarget: 'again', targetName: 'staging' }, sure(other.uri)),
-    ).rejects.toThrow(/"staging" and "again" are the same database/)
+    await expect(runCopy(config, { from: 'again', to: 'staging' }, sure)).rejects.toThrow(
+      /"staging" and "again" are the same database/,
+    )
   })
 
   it('creates nothing on a dry run', async () => {
     const live = await world.site('live')
     const laptop = await world.site()
-    const config = { ...toward(live.uri, ''), targets: { local: { to: laptop.uri } } }
+    const config = toLaptop(live.uri, laptop.uri)
     await runCopy(config, undefined, { dryRun: true })
     if (laptop.uri.startsWith('file:')) {
       expect(existsSync(laptop.uri.slice('file:'.length))).toBe(false)

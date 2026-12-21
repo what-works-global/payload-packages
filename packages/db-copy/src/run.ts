@@ -10,7 +10,7 @@ import { DbCopyError } from './errors.js'
 export type RunOptions = {
   acceptMigrations?: string[]
   allowWritableSource?: boolean
-  /** The target database's name, typed ahead of time. */
+  /** The target's name in the config, typed ahead of time. */
   confirm?: string
   directory: string
   docker?: boolean
@@ -18,7 +18,7 @@ export type RunOptions = {
   environment?: Environment
   /** Replaced in tests, where every database is on this computer. */
   isLocal?: () => Promise<boolean>
-  /** Whether a target was named. Without one, only a local database will do. */
+  /** Whether a target was named with --to. Without one, only a local database will do. */
   isNamed: boolean
   /** Replaced in tests. */
   open?: (args: OpenArgs) => Promise<Session>
@@ -32,13 +32,11 @@ const withSession = async <T>(
   options: RunOptions,
   work: (session: Session, engine: Engine) => Promise<T>,
 ): Promise<T> => {
-  const engine = engineFor(run.from)
-  for (const uri of [run.source, run.target]) {
-    if (engineFor(uri) !== engine) {
-      throw new DbCopyError(
-        `\`from\` is ${engine.name}, and the other database is ${engineFor(uri).name}. Both have to be the same kind.`,
-      )
-    }
+  const engine = engineFor(run.target)
+  if (run.source && engineFor(run.source) !== engine) {
+    throw new DbCopyError(
+      `"${run.sourceName}" is ${engineFor(run.source).name}, and "${run.targetName}" is ${engine.name}. Both have to be the same kind.`,
+    )
   }
   const { directory, docker } = options
   const session = await (options.open ?? engine.open)({ config, directory, docker, run })
@@ -49,35 +47,33 @@ const withSession = async <T>(
   }
 }
 
-/** The checks that protect the live database. Nothing gets past them, whatever was typed. */
+/**
+ * The checks that protect the source. Nothing gets past them, whatever was typed. Where a
+ * target may point was checked before connecting, against its `address`.
+ */
 const assertSafe = async (
   run: Run,
   session: Session,
   engine: Engine,
   { allowWritableSource }: RunOptions,
 ): Promise<void> => {
-  if (
-    engine.pointsAtSame(run.target, run.from, session.hosts) ||
-    (await session.isSameAs('from'))
-  ) {
-    throw new DbCopyError(
-      `"${run.targetName}" is the same database as \`from\`, which is only ever read from. Nothing was changed.\n\n${engine.mistakenHint}`,
-    )
+  if (!run.source) {
+    return
   }
   if (
-    run.sourceName &&
-    (engine.pointsAtSame(run.target, run.source) || (await session.isSameAs('source')))
+    engine.pointsAtSame(run.target, run.source, session.hosts) ||
+    (await session.isSameAsSource())
   ) {
     throw new DbCopyError(
-      `"${run.targetName}" and "${run.sourceName}" are the same database. Nothing was changed.`,
+      `"${run.targetName}" and "${run.sourceName}" are the same database. Nothing was changed.\n\n${engine.mistakenHint}`,
     )
   }
-  if (!run.sourceName && !allowWritableSource) {
+  if (!allowWritableSource) {
     const privileges = await session.writePrivileges()
     if (privileges.length) {
       const shown = privileges.slice(0, 5).join(', ')
       throw new DbCopyError(
-        `The login for \`from\` can change the live database (${shown}${privileges.length > 5 ? '…' : ''}). Use one that can only read, or add --allow-writable-source.`,
+        `The login for "${run.sourceName}" can change it (${shown}${privileges.length > 5 ? '…' : ''}). Use one that can only read, or add --allow-writable-source.`,
       )
     }
   }
@@ -129,25 +125,23 @@ const confirm = async ({
   needsCare,
   options,
   question,
-  run,
   terminal,
 }: {
   /** Data this tool didn't put there. */
   hasUnmarkedData: boolean
   local: boolean
-  /** The database's own name. */
+  /** The target's name in the config, which is what's typed. */
   name: string
   /** Something worth stopping for, even with --yes. */
   needsCare?: boolean
   options: RunOptions
   question: string
-  run: Run
   terminal: Terminal
 }): Promise<void> => {
   if (options.confirm !== undefined) {
     if (options.confirm !== name) {
       throw new DbCopyError(
-        `--confirm says "${options.confirm}", but "${run.targetName}" is the database "${name}". Nothing was changed.`,
+        `--confirm says "${options.confirm}", but the target is "${name}". Nothing was changed.`,
       )
     }
     return
@@ -286,6 +280,25 @@ const promiseOf = (summary: Summary, hasUnmarkedData: boolean): string =>
     links: summary.links.map(({ from, to }) => [from, to]),
   })
 
+/** Both ends and where their logins came from, before anything connects. */
+const sayEnds = (run: Run, say: (text: string) => void): void => {
+  const engine = engineFor(run.target)
+  if (run.source) {
+    say(`From  ${engine.describe(run.source)} ("${run.sourceName}")`)
+    if (run.sourceHint) {
+      say(`      login: ${run.sourceHint}`)
+    }
+  }
+  const isHere = engine.hasLocalAddress(run.target)
+  say(
+    `${run.source ? 'To  ' : 'In  '}  ${engine.describe(run.target)} ("${run.targetName}"${isHere ? ', on this computer' : ''})`,
+  )
+  if (run.targetHint) {
+    say(`      login: ${run.targetHint}`)
+  }
+  say('')
+}
+
 export const copy = async (
   config: LooseConfig,
   run: Run,
@@ -294,14 +307,15 @@ export const copy = async (
 ): Promise<void> => {
   const { say } = terminal
   let hosts: string[] = []
+  sayEnds(run, say)
 
   await withSession(config, run, options, async (session, engine) => {
     ;({ hosts } = session)
-    const name = engine.databaseName(run.target)
+    const name = run.targetName
     const local = await (options.isLocal ?? session.isLocal)()
     if (!options.isNamed && !local) {
       throw new DbCopyError(
-        `"${run.targetName}" has a local address, but its server says it's somewhere else. If that's right, name it: db-copy ${run.targetName}`,
+        `"${run.targetName}" has a local address, but its server says it's somewhere else. If that's right, name it: db-copy --from ${run.sourceName} --to ${run.targetName}`,
       )
     }
     await assertSafe(run, session, engine, options)
@@ -313,11 +327,7 @@ export const copy = async (
     }
     const summary = await session.plan()
 
-    say(`From  ${engine.describe(run.source)}${run.sourceName ? ` ("${run.sourceName}")` : ''}`)
-    say(
-      `To    ${engine.describe(run.target)} ("${run.targetName}"${local ? ', on this computer' : ''})`,
-    )
-    say('')
+    const source = run.source as string
     say(describeSummary(summary))
     say('')
     await assertMigrations(session, options.acceptMigrations)
@@ -337,8 +347,7 @@ export const copy = async (
       local,
       needsCare: summary.links.length > 0,
       options,
-      question: `Replace what's in "${run.targetName}"?${local ? '' : ' Edits made there during the copy can be lost.'}`,
-      run,
+      question: `Replace what's in "${run.targetName}" (${engine.describe(run.target)})?${local ? '' : ' Edits made there during the copy can be lost.'}`,
       terminal,
     })
     session.prepare(say)
@@ -364,14 +373,14 @@ export const copy = async (
         await session.load(say)
         finish()
         isSwapping = true
-        await session.swap(engine.describe(run.source))
+        await session.swap(engine.describe(source))
       })
     } catch (error) {
       const isHalfDone =
         isSwapping && (await session.previous().catch(() => null))?.state === 'swapping'
       if (isHalfDone) {
         throw new DbCopyError(
-          `The swap stopped part way through, so "${run.targetName}" is half replaced: ${redact((error as Error).message, [run.from, run.source, run.target])}\n\nPut everything back with: db-copy restore ${run.targetName}`,
+          `The swap stopped part way through, so "${run.targetName}" is half replaced: ${redact((error as Error).message, [run.source, run.target])}\n\nPut everything back with: db-copy restore ${run.targetName}`,
         )
       }
       await session.discard().catch(() => {})
@@ -394,8 +403,9 @@ export const copy = async (
     await runAfter(
       run.after,
       environmentFor(options.environment ?? process.env, {
-        from: run.from,
         hosts,
+        pinned: run.pinned,
+        source: run.source,
         target: run.target,
       }),
       options.directory,
@@ -408,9 +418,9 @@ export const restore = async (
   run: Run,
   options: RunOptions,
   terminal: Terminal,
-): Promise<void> =>
-  withSession(config, run, options, async (session, engine) => {
-    await assertSafe(run, session, engine, { ...options, allowWritableSource: true })
+): Promise<void> => {
+  sayEnds(run, terminal.say)
+  return withSession(config, run, options, async (session, engine) => {
     const previous = await session.previous()
     if (!previous) {
       throw new DbCopyError(
@@ -430,12 +440,11 @@ export const restore = async (
     const local = await (options.isLocal ?? session.isLocal)()
     await session.pause()
     await confirm({
-      name: engine.databaseName(run.target),
+      name: run.targetName,
       hasUnmarkedData: false,
       local,
       options,
-      question: `Undo the last copy to "${run.targetName}"?`,
-      run,
+      question: `Undo the last copy to "${run.targetName}" (${engine.describe(run.target)})?`,
       terminal,
     })
     await session.resume()
@@ -452,3 +461,4 @@ export const restore = async (
     }
     terminal.say('Done. Everything is back as it was.')
   })
+}

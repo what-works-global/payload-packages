@@ -22,7 +22,8 @@ import {
 
 // Every database here is real, and so are the dump tools. Without the tools installed, or
 // Docker running, there's nothing to test.
-const local = { targetName: 'local' }
+const local = { from: 'live', to: 'local' }
+const toStaging = { from: 'live', to: 'staging' }
 
 describe.skipIf(!tools)('copying', () => {
   let world: World
@@ -92,16 +93,18 @@ describe.skipIf(!tools)('copying', () => {
         twoFactors: 'empty',
         users: 'empty',
       },
-      from: uri('live'),
-      targets: {
-        local: { to: uri('laptop') },
+      ...more,
+      databases: {
+        live: { read: uri('live') },
+        local: { write: uri('laptop') },
         staging: {
           collections: { roles: 'keep', twoFactors: 'keep', users: 'keep' },
           globals: { analytics: 'keep' },
-          to: uri('staging'),
+          read: uri('staging'),
+          write: uri('staging'),
         },
+        ...more.databases,
       },
-      ...more,
     }) satisfies LooseConfig
 
   const setUp = async (more?: Partial<LooseConfig>) => {
@@ -165,9 +168,9 @@ describe.skipIf(!tools)('copying', () => {
   })
 
   it('refreshes staging, keeping its own records, and can undo it', async () => {
-    const { name, before, config, production, staging } = await setUp()
-    const confirm = name('staging')
-    await runCopy(config, { targetName: 'staging' }, { ...elsewhere, confirm })
+    const { before, config, production, staging } = await setUp()
+    const confirm = 'staging'
+    await runCopy(config, toStaging, { ...elsewhere, confirm })
     const after = await contents(staging)
     expect(after).toMatchObject({
       _analytics_versions: [{ version: { tag: 'STAGING' } }],
@@ -185,22 +188,18 @@ describe.skipIf(!tools)('copying', () => {
     expect(after.globals).toHaveLength(2)
     expect(await contents(production)).toEqual(before.production)
 
-    await runRestore(config, { targetName: 'staging' }, { ...elsewhere, confirm })
+    await runRestore(config, { to: 'staging' }, { ...elsewhere, confirm })
     expect(await contents(staging)).toEqual(before.staging)
-    await expect(
-      runRestore(config, { targetName: 'staging' }, { ...elsewhere, confirm }),
-    ).rejects.toThrow(/no copy to undo/)
+    await expect(runRestore(config, { to: 'staging' }, { ...elsewhere, confirm })).rejects.toThrow(
+      /no copy to undo/,
+    )
   })
 
-  it('copies all versions, or other targets, when asked', async () => {
-    const { name, before, config, laptop, staging } = await setUp({ versions: 'all' })
+  it('copies all versions, or from another database, when asked', async () => {
+    const { before, config, laptop, staging } = await setUp({ versions: 'all' })
     await runCopy(config, local)
     expect((await contents(laptop))._pages_versions).toHaveLength(2)
-    await runCopy(
-      config,
-      { fromTarget: 'staging', targetName: 'local' },
-      { confirm: name('laptop') },
-    )
+    await runCopy(config, { from: 'staging', to: 'local' }, { confirm: 'local' })
     expect((await contents(laptop)).pages).toEqual([{ slug: 'draft', title: 'Staging page' }])
     expect(await contents(staging)).toEqual(before.staging)
   })
@@ -216,105 +215,119 @@ describe.skipIf(!tools)('copying', () => {
     const { config, laptop, production } = await setUp()
     await production.collection('media').drop()
     await laptop.collection('media').insertOne({ filename: 'mine.png' })
-    const { said } = await runCopy(config, local, { confirm: laptop.databaseName })
+    const { said } = await runCopy(config, local, { confirm: 'local' })
     expect((await contents(laptop)).media).toEqual([{ filename: 'mine.png' }])
     expect(said.join('\n')).toContain('Not in the source yet, so left as they are: media')
   })
 
-  describe('never writes to the live database', () => {
-    const attempts: [string, (uri: (name: string) => string) => Partial<LooseConfig>, object][] = [
-      ['by its own address', (uri) => ({ targets: { oops: { to: uri('live') } } }), {}],
+  describe('never copies into its source', () => {
+    const attempts: [string, (uri: (name: string) => string) => Partial<LooseConfig>][] = [
+      ['by its own address', (uri) => ({ databases: { oops: { write: uri('live') } } })],
       [
         'by another address for it',
         (uri) => ({
-          targets: { oops: { to: uri('live').replace('127.0.0.1', 'localhost') } },
+          databases: { oops: { write: uri('live').replace('127.0.0.1', 'localhost') } },
         }),
-        {},
-      ],
-      [
-        'while taking the data from somewhere else',
-        (uri) => ({ targets: { oops: { to: uri('live') }, staging: { to: uri('staging') } } }),
-        { fromTarget: 'staging' },
       ],
     ]
-    it.each(attempts)('%s', async (_, more, typed) => {
-      const { name, before, production, uri } = await setUp()
+    it.each(attempts)('%s', async (_, more) => {
+      const { before, production, uri } = await setUp()
       const config = configFor(uri, more(uri))
       for (const place of [{}, elsewhere]) {
         await expect(
-          runCopy(
-            config,
-            { targetName: 'oops', ...typed },
-            { confirm: name('live'), yes: true, ...place },
-          ),
-        ).rejects.toThrow(/same database as `from`/)
-        await expect(
-          runRestore(config, { targetName: 'oops' }, { confirm: name('live'), ...place }),
-        ).rejects.toThrow(/same database as `from`/)
+          runCopy(config, { from: 'live', to: 'oops' }, { confirm: 'oops', yes: true, ...place }),
+        ).rejects.toThrow(/"oops" and "live" are the same database/)
       }
       expect(await contents(production, { all: true })).toEqual(before.production)
     })
 
     it('even while it’s still empty', async () => {
       const { uri } = world.databases()
-      const config = configFor(uri, { targets: { oops: { to: uri('live') } } })
-      await expect(runCopy(config, { targetName: 'oops' })).rejects.toThrow(/same database/)
+      const config = configFor(uri, { databases: { oops: { write: uri('live') } } })
+      await expect(runCopy(config, { from: 'live', to: 'oops' })).rejects.toThrow(/same database/)
+    })
+  })
+
+  describe('never writes where the config doesn’t say', () => {
+    it('into a database without a `write` login', async () => {
+      const { before, config, production } = await setUp()
+      await expect(runCopy(config, { from: 'staging', to: 'live' })).rejects.toThrow(
+        /no `write` login/,
+      )
+      expect(await contents(production, { all: true })).toEqual(before.production)
+    })
+
+    it('with a login that points away from its `address`, copying or undoing', async () => {
+      const { before, production, uri } = await setUp()
+      const config = configFor(uri, {
+        databases: {
+          staging: { address: uri('staging'), read: uri('staging'), write: uri('live') },
+        },
+      })
+      const options = { ...elsewhere, confirm: 'staging' }
+      await expect(runCopy(config, toStaging, options)).rejects.toThrow(
+        /The login for "staging" points at .*live.*, but its `address` is .*staging/,
+      )
+      await expect(runRestore(config, { to: 'staging' }, options)).rejects.toThrow(/points at/)
+      expect(await contents(production, { all: true })).toEqual(before.production)
     })
   })
 
   describe('asks before it changes anything', () => {
     it('by name, for a database that isn’t on this computer', async () => {
       const { name, before, config, staging } = await setUp()
-      const typed = { targetName: 'staging' }
+      const typed = toStaging
       await expect(runCopy(config, typed, elsewhere)).rejects.toThrow(/Add --confirm staging/)
-      for (const answer of ['', 'y', 'staging']) {
+      // The database's own name isn't the answer: its name in the config is.
+      for (const answer of ['', 'y', name('staging')]) {
         await expect(
           runCopy(config, typed, { ...elsewhere, yes: false }, script([answer])),
         ).rejects.toThrow(/Nothing was changed/)
       }
-      await expect(runCopy(config, typed, { ...elsewhere, confirm: 'staging' })).rejects.toThrow(
-        /--confirm says "staging"/,
-      )
+      await expect(
+        runCopy(config, typed, { ...elsewhere, confirm: name('staging') }),
+      ).rejects.toThrow(`--confirm says "${name('staging')}", but the target is "staging"`)
       expect(await contents(staging, { all: true })).toEqual(before.staging)
-      const person = script([name('staging')])
+      const person = script(['staging'])
       await runCopy(config, typed, { ...elsewhere, yes: false }, person)
-      expect(person.asked[0]).toContain(`Type ${name('staging')}`)
+      expect(person.asked[0]).toContain('Type staging')
     })
 
     it('by name, for a local database holding data it didn’t put there', async () => {
-      const { name, config, laptop } = await setUp()
+      const { config, laptop } = await setUp()
       await laptop.collection('pages').insertOne({ slug: 'mine' })
-      await expect(runCopy(config, local)).rejects.toThrow(`Add --confirm ${name('laptop')}`)
+      await expect(runCopy(config, local)).rejects.toThrow('Add --confirm local')
       expect((await contents(laptop)).pages).toEqual([{ slug: 'mine' }])
     })
 
     it('and changes nothing in a dry run', async () => {
       const { before, config, staging } = await setUp()
-      const { said } = await runCopy(
-        config,
-        { targetName: 'staging' },
-        { ...elsewhere, dryRun: true },
-      )
+      const { said } = await runCopy(config, toStaging, { ...elsewhere, dryRun: true })
       expect(said.join('\n')).toMatch(/Copy {4}globals, media, pages.*dry run/s)
       expect(await contents(staging, { all: true })).toEqual(before.staging)
     })
 
     it('won’t pick a database on its own that says it’s somewhere else', async () => {
       const { laptop, uri } = await setUp()
-      const config = configFor(uri, { targets: { local: { to: uri('laptop') } } })
-      await runCopy(config)
+      const config = {
+        ...configFor(uri),
+        databases: { live: { read: uri('live') }, local: { write: uri('laptop') } },
+      }
+      await runCopy(config, { from: 'live' })
       expect((await contents(laptop)).pages).toHaveLength(2)
-      await expect(runCopy(config, {}, elsewhere)).rejects.toThrow(/says it's somewhere else/)
+      await expect(runCopy(config, { from: 'live' }, elsewhere)).rejects.toThrow(
+        /says it's somewhere else/,
+      )
     })
   })
 
   describe('with kept records', () => {
     it('stops when the two databases have run different migrations', async () => {
-      const { name, before, config, production, staging } = await setUp()
+      const { before, config, production, staging } = await setUp()
       await production.collection('payload-migrations').insertOne({ name: 'two' })
       await staging.collection('payload-migrations').insertOne({ name: 'three' })
-      const typed = { targetName: 'staging' }
-      const options = { ...elsewhere, confirm: name('staging') }
+      const typed = toStaging
+      const options = { ...elsewhere, confirm: 'staging' }
       await expect(runCopy(config, typed, options)).rejects.toThrow(
         /two\n {2}three[\s\S]*--accept-migrations two,three/,
       )
@@ -332,28 +345,27 @@ describe.skipIf(!tools)('copying', () => {
     })
 
     it('says when one points at something that’s about to go', async () => {
-      const { name, config, uri } = await setUp()
+      const { config, uri } = await setUp()
       const wrong = configFor(uri, {
-        targets: { staging: { collections: { users: 'keep' }, to: uri('staging') } },
+        databases: {
+          staging: { collections: { users: 'keep' }, read: uri('staging'), write: uri('staging') },
+        },
       })
       const person = script()
-      await runCopy(
-        wrong,
-        { targetName: 'staging' },
-        { ...elsewhere, confirm: name('staging'), dryRun: true },
-        person,
-      )
+      await runCopy(wrong, toStaging, { ...elsewhere, confirm: 'staging', dryRun: true }, person)
       expect(person.said.join('\n')).toContain('1 in users, pointing at roles')
-      const right = await runCopy(config, { targetName: 'staging' }, { ...elsewhere, dryRun: true })
+      const right = await runCopy(config, toStaging, { ...elsewhere, dryRun: true })
       expect(right.said.join('\n')).not.toContain('pointing at')
     })
   })
 
-  it('runs the `after` command with nothing pointing at the live database', async () => {
+  it('runs the `after` command with nothing pointing at the source', async () => {
     const { name, uri } = await setUp()
     const file = path.join(tmpdir(), `db-copy-after-${name('x')}.json`)
     const command = `node -e 'require("fs").writeFileSync(${JSON.stringify(file)}, JSON.stringify(process.env))'`
-    const config = configFor(uri, { targets: { local: { after: command, to: uri('laptop') } } })
+    const config = configFor(uri, {
+      databases: { local: { after: command, write: uri('laptop') } },
+    })
     await runCopy(config, local, {
       environment: {
         ...process.env,

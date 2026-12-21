@@ -5,6 +5,7 @@ import * as streams from 'pg-copy-streams'
 import type { Engine, OpenArgs, Session, Summary } from '../../engine.js'
 
 import { loadDriver } from '../../driver.js'
+import { sourceOf } from '../../engine.js'
 import { DbCopyError } from '../../errors.js'
 import { redact } from '../index.js'
 import { wholeVersionsNote } from '../rules.js'
@@ -25,6 +26,7 @@ import {
   type SqlPlan,
 } from '../sql/plan.js'
 import {
+  batch,
   changingTables,
   clearBrokenLinks,
   copyIdentities,
@@ -59,6 +61,7 @@ import {
   hasLocalAddress,
   hostsOf,
   matches,
+  matchesPin,
   pointsAtSame,
   secretsIn,
   VARIABLES,
@@ -132,14 +135,11 @@ const open = async ({
       )
     }
   }
-  let from!: PgClient
+  // Undoing a copy has no source, and never asks for one.
   let source!: PgClient
   let target!: PgClient
   const connectAll = async () => {
-    from = await connect(run.from, '`from`')
-    await readOnly(from)
-    source = from
-    if (run.sourceName) {
+    if (run.source) {
       source = await connect(run.source, `"${run.sourceName}"`)
       await readOnly(source)
     }
@@ -333,7 +333,7 @@ const open = async ({
     },
     hosts: [],
     isLocal: async () => hasLocalAddress(run.target) && !(await seemsHosted(target)),
-    isSameAs: (other) => isSameDatabase(other === 'from' ? from : source, target),
+    isSameAsSource: () => (run.source ? isSameDatabase(source, target) : Promise.resolve(false)),
     load: async (say) => {
       const { plan, sourceCatalog, targetCatalog } = ready()
       const created = new Set(plan.create.map(({ table }) => table))
@@ -410,12 +410,14 @@ const open = async ({
           ],
           own: NEW_SCHEMA,
         })
-        for (const { key, table } of linksBetween(sourceCatalog, [...created], created)) {
-          await target.query(
-            `ALTER TABLE ${quote(table.name)} ADD CONSTRAINT ${quote(key.name)} ${key.definition}`,
-          )
-        }
-        // Waiting for the swap shouldn't hold anything on the live database.
+        await batch(
+          target,
+          linksBetween(sourceCatalog, [...created], created).map(
+            ({ key, table }) =>
+              `ALTER TABLE ${quote(table.name)} ADD CONSTRAINT ${quote(key.name)} ${key.definition}`,
+          ),
+        )
+        // Waiting for the swap shouldn't hold anything on the source.
         await source.query('COMMIT')
       } catch (error) {
         throw explained(error)
@@ -464,7 +466,7 @@ const open = async ({
       const sourceCatalog = await readCatalog(source, schema)
       if (!sourceCatalog.tables.size) {
         throw new DbCopyError(
-          `There are no tables in the "${schema}" schema of ${describe(run.source)} to copy.`,
+          `There are no tables in the "${schema}" schema of ${describe(sourceOf(run))} to copy.`,
         )
       }
       // Once the lock is held there's a transaction open already, and ending it would let go.
@@ -605,7 +607,7 @@ const open = async ({
         throw explained(error)
       }
     },
-    writePrivileges: () => writePrivileges(from, schema),
+    writePrivileges: () => (run.source ? writePrivileges(source, schema) : Promise.resolve([])),
   }
 }
 
@@ -617,8 +619,9 @@ export const postgres: { open: typeof open } & Engine = {
   hostsOf,
   isAddress: matches,
   matches,
+  matchesPin,
   mistakenHint:
-    "If it isn't, `from` is probably a read replica of the same server. Use the main server's address there instead, with a login that can only read.",
+    "If it isn't, the source is probably a read replica of the same server. Use the main server's address for it instead, with a login that can only read.",
   open,
   pointsAtSame,
   secrets: secretsIn,

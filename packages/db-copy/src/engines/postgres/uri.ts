@@ -1,6 +1,14 @@
 import { DbCopyError } from '../../errors.js'
 
-type Parts = { database: string; host: string; password: string; port: string; user: string }
+type Parts = {
+  database: string
+  host: string
+  /** Startup options, where a Supabase pooler can also be told the project. */
+  options: string
+  password: string
+  port: string
+  user: string
+}
 
 /** Reads an address the way the driver does, where an option can override the rest. */
 const parse = (uri: string): Parts => {
@@ -19,6 +27,7 @@ const parse = (uri: string): Parts => {
       return {
         database,
         host,
+        options: given('options', ''),
         password: given('password', decodeURIComponent(password)),
         port: given('port', port || '5432'),
         user,
@@ -60,7 +69,9 @@ export const databaseName = (uri: string): string => parse(uri).database
 
 export const describe = (uri: string): string => {
   const { database, host, port } = parse(uri)
-  return `${host}${port === '5432' ? '' : `:${port}`}/${database}`
+  // A pooler is shared by every project in its region, so its name alone doesn't say which.
+  const project = /\.pooler\.supabase\.(?:co|com|net)$/.test(host) ? projectOf(uri) : undefined
+  return `${host}${port === '5432' ? '' : `:${port}`}/${database}${project ? ` (project ${project})` : ''}`
 }
 
 /** A path is a socket, which only this computer has. */
@@ -94,6 +105,40 @@ const serverOf = (uri: string): string => {
     return host.replace(/^([^.]+?)-pooler\./, '$1.')
   }
   return `${/^(?:localhost|\[?::1\]?)$/.test(host) ? '127.0.0.1' : host}:${port}`
+}
+
+/**
+ * The one Supabase project a login reaches, or nothing if it can't be told. A pooler is
+ * shared, so its address needs the project, in the login's name or its options, and both
+ * have to agree.
+ */
+const projectOf = (uri: string): string | undefined => {
+  const { host, options, user } = parse(uri)
+  const named = [
+    /^db\.([a-z0-9]+)\.supabase\.(?:co|com|net)$/.exec(host)?.[1],
+    /\.pooler\.supabase\.(?:co|com|net)$/.test(host) ? /\.([a-z0-9]+)$/.exec(user)?.[1] : undefined,
+    /(?:^|\s)(?:-c\s*)?reference=([a-z0-9]+)/i.exec(options)?.[1]?.toLowerCase(),
+  ].filter((project): project is string => Boolean(project))
+  return new Set(named).size === 1 ? named[0] : undefined
+}
+
+const isSupabase = (uri: string): boolean => /\.supabase\.(?:co|com|net)$/.test(parse(uri).host)
+
+/** Whether a login points exactly where a pinned address says. Anything unsure doesn't. */
+export const matchesPin = (uri: string, address: string): boolean => {
+  try {
+    if (isSupabase(uri) || isSupabase(address)) {
+      const project = projectOf(uri)
+      return (
+        project !== undefined &&
+        project === projectOf(address) &&
+        databaseName(uri) === databaseName(address)
+      )
+    }
+    return pointsAtSame(uri, address)
+  } catch {
+    return false
+  }
 }
 
 export const pointsAtSame = (uri: string, other: string): boolean => {

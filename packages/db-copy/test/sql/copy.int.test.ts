@@ -6,7 +6,7 @@ import type { LooseConfig } from '../../src/types.js'
 
 import { startPayload } from '../shared/payload.js'
 import { everyKind } from './databases.js'
-import { databaseName, shapeOf } from './world.js'
+import { shapeOf } from './world.js'
 import { elsewhere, runCopy, runRestore, startWorld, type World } from './world.js'
 
 // By a path TypeScript can't follow, since it's another package's source.
@@ -36,8 +36,7 @@ describe.each(everyKind())('copying $name', (databases) => {
     const laptop = await world.site()
     const { said } = await runCopy({
       collections,
-      from: live.uri,
-      targets: { local: { to: laptop.uri } },
+      databases: { live: { read: live.uri }, local: { write: laptop.uri } },
     })
     const now = await laptop.read()
     const was = live.contents!
@@ -71,17 +70,17 @@ describe.each(everyKind())('copying $name', (databases) => {
     const staging = await world.site('staging')
     const config: LooseConfig = {
       collections,
-      from: live.uri,
-      targets: {
+      databases: {
+        live: { read: live.uri },
         staging: {
           collections: { roles: 'keep', twoFactors: 'keep', users: 'keep' },
           globals: { analytics: 'keep' },
-          to: staging.uri,
+          write: staging.uri,
         },
       },
     }
-    const typed = { targetName: 'staging' }
-    const confirm = databaseName(staging.uri)
+    const typed = { from: 'live', to: 'staging' }
+    const confirm = 'staging'
     const before = await shapeOf(databases, staging.uri)
     const { said } = await runCopy(config, typed, { ...elsewhere, confirm })
     // Every link, index, rule and list of options is back where it was.
@@ -110,11 +109,10 @@ describe.each(everyKind())('copying $name', (databases) => {
     const staging = await world.site('staging')
     const config: LooseConfig = {
       collections: { default: 'copy' },
-      from: live.uri,
-      targets: { staging: { to: staging.uri } },
+      databases: { live: { read: live.uri }, staging: { write: staging.uri } },
     }
-    const typed = { targetName: 'staging' }
-    const options = { ...elsewhere, confirm: databaseName(staging.uri) }
+    const typed = { from: 'live', to: 'staging' }
+    const options = { ...elsewhere, confirm: 'staging' }
     let uri = staging.uri
     if (databases.name === 'Postgres') {
       await databases.query(staging.uri, `CREATE ROLE app_only LOGIN PASSWORD 'x'`)

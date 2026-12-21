@@ -47,30 +47,53 @@ export type GlobalRules<C extends GeneratedConfig> =
   | Rule
   | WithDefault<Rule, GlobalSlug<C>>
 
-export type Target<C extends GeneratedConfig = GeneratedConfig> = {
+/**
+ * A connection string, or a function that fetches one. A function is only called when its
+ * database is picked for a run, so a login nobody asked for is never fetched.
+ */
+export type Uri = (() => Promise<string | undefined> | string | undefined) | string | undefined
+
+/** A login, with a note on where it comes from, shown before anything connects. */
+export type Login = { hint?: string; uri: Uri } | Uri
+
+export type Database<C extends GeneratedConfig = GeneratedConfig> = {
   /**
-   * A command to run once the copy succeeds, such as migrations. Anything in its
-   * environment that points at the `from` database points at this one instead.
+   * Where this database is, without a password, such as
+   * `mongodb+srv://cluster0.example.mongodb.net/staging`. Its logins must point here, or the
+   * run stops before connecting. Required for any database that's written to and isn't on
+   * this computer.
+   */
+  address?: string
+  /**
+   * A command to run after a copy into this database succeeds, such as migrations. Anything
+   * in its environment that names a database is pointed at this one instead.
    */
   after?: string
-  /** Rules that are different for this target. The rest come from the usual ones. */
+  /** Rules that are different when this is the target. The rest come from the usual ones. */
   collections?: { default?: 'empty' | 'keep' } & Partial<Record<CollectionSlug<C>, Rule>>
-  /** Rules that are different for this target. The rest come from the usual ones. */
+  /** Rules that are different when this is the target. The rest come from the usual ones. */
   globals?: ({ default?: Rule } & Partial<Record<GlobalSlug<C>, Rule>>) | Rule
-  /** The connection string. */
-  to: string | undefined
+  /** A login that can only read. With one, this database can be copied from. */
+  read?: Login
+  /** Rules that are different when this is the target. The rest come from the usual ones. */
+  tables?: Record<string, Rule>
+  /** A login that can write. Without one, nothing is ever copied into this database. */
+  write?: Login
 }
 
 export type DbCopyConfig<C extends GeneratedConfig = GeneratedConfig> = {
   /** The usual rule for each collection. */
   collections: CollectionRules<C>
   /**
+   * The databases, by the names you type: `db-copy --from production --to staging`. One that
+   * can be read from needs `read`; one that can be copied into needs `write`.
+   */
+  databases: Record<string, Database<C>>
+  /**
    * An image with MongoDB's dump tools, such as `mongo:8.0`. By default it builds a small one
    * of its own.
    */
   dockerImage?: string
-  /** The live site's connection string. It's only ever read from. */
-  from: string | undefined
   /** The usual rule for each global. Every global is copied if this is left out. */
   globals?: GlobalRules<C>
   /**
@@ -85,8 +108,6 @@ export type DbCopyConfig<C extends GeneratedConfig = GeneratedConfig> = {
    * listed are left alone.
    */
   tables?: Record<string, Rule>
-  /** The places data can go. The names are yours: `db-copy staging` uses `staging`. */
-  targets: Record<string, Target<C>>
   /** How much history to copy with each record. Defaults to `latest`. */
   versions?: 'all' | 'latest'
 }
@@ -94,17 +115,23 @@ export type DbCopyConfig<C extends GeneratedConfig = GeneratedConfig> = {
 /** The config with its types removed, as the tool reads it. */
 export type LooseRules = { [slug: string]: Rule | undefined; default?: Rule }
 
+export type LooseDatabase = {
+  address?: string
+  after?: string
+  collections?: LooseRules
+  globals?: LooseRules | Rule
+  read?: Login
+  tables?: Record<string, Rule>
+  write?: Login
+}
+
 export type LooseConfig = {
   collections: LooseRules
+  databases: Record<string, LooseDatabase>
   dockerImage?: string
-  from?: string
   globals?: LooseRules | Rule
   names?: Record<string, string>
   schema?: string
   tables?: Record<string, Rule>
-  targets: Record<
-    string,
-    { after?: string; collections?: LooseRules; globals?: LooseRules | Rule; to?: string }
-  >
   versions?: 'all' | 'latest'
 }

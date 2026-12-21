@@ -12,7 +12,7 @@ type Address = {
 
 // A login's own `@`, `:` and `/` have to be encoded, so the first ones are separators.
 const ADDRESS =
-  /^mongodb(\+srv)?:\/\/(?:([^:@/]*)(?::([^@/]*))?@)?([^/?@]+)(?:\/([^?]*))?(?:\?(.*))?$/
+  /^mongodb(\+srv)?:\/\/(?:([^:@/]*)(?::([^@/]*))?@)?([^/?@]+)(?:\/([^?]*))?(?:\?(.*))?$/i
 
 const tryParse = (uri: string): Address | undefined => {
   const match = ADDRESS.exec(uri.trim())
@@ -95,6 +95,24 @@ export const pointsAtSame = (uri: string, other: string, hosts: string[] = []): 
     ),
   )
   return same && databaseName(uri) === databaseName(other)
+}
+
+/**
+ * Whether a login points exactly where a pinned address says: found the same way (through
+ * DNS or not), every server one the address names, and the same database.
+ */
+export const matchesPin = (uri: string, address: string): boolean => {
+  const [login, pinned] = [tryParse(uri), tryParse(address)]
+  if (!login || !pinned || login.isSRV !== pinned.isSRV) {
+    return false
+  }
+  const named = (host: string) =>
+    (host.includes(':') || pinned.isSRV ? host : `${host}:27017`).toLowerCase()
+  const known = new Set(pinned.hosts.map(named))
+  return (
+    login.hosts.every((host) => known.has(named(host))) &&
+    databaseName(uri) === databaseName(address)
+  )
 }
 
 /**

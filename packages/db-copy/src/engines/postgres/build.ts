@@ -1,4 +1,4 @@
-import type { Client } from 'pg'
+import type { Client, QueryResult } from 'pg'
 import type { from as CopyFrom, to as CopyTo } from 'pg-copy-streams'
 
 import { pipeline } from 'node:stream/promises'
@@ -15,6 +15,19 @@ export const NEW_SCHEMA = '__db_copy_new'
 export const OLD_SCHEMA = '__db_copy_old'
 
 const text = (value: string): string => `'${value.replaceAll("'", "''")}'`
+
+/**
+ * Sends statements together, in order, as one request. Over a long way to the server each
+ * request costs a round trip, and a copy has thousands of statements. They still run one
+ * after another, in the same transaction, and the first error stops the rest.
+ */
+export const batch = async (client: Client, statements: string[]): Promise<QueryResult[]> => {
+  if (!statements.length) {
+    return []
+  }
+  const results = (await client.query(statements.join(';\n'))) as QueryResult | QueryResult[]
+  return Array.isArray(results) ? results : [results]
+}
 
 /** The enums only new or replaced tables use. One that a staying table uses is shared. */
 export const sharedEnums = (target: PgCatalog, stay: string[]): Set<string> =>
@@ -59,23 +72,22 @@ export const createTables = async ({
   const enums = [
     ...new Set(tables.flatMap(({ columns }) => columns.flatMap((column) => column.enum ?? []))),
   ].filter((name) => !shared.has(name))
-  for (const name of enums) {
-    const labels = (source.enums.get(name) ?? []).map(text).join(', ')
-    await target.query(`CREATE TYPE ${quote(name)} AS ENUM (${labels})`)
-  }
-  for (const table of tables) {
-    for (const { name, definition } of table.sequences) {
-      await target.query(`CREATE SEQUENCE ${quote(name)} ${definition}`)
-    }
-    await target.query(
+  await batch(target, [
+    ...enums.map(
+      (name) =>
+        `CREATE TYPE ${quote(name)} AS ENUM (${(source.enums.get(name) ?? []).map(text).join(', ')})`,
+    ),
+    ...tables.flatMap((table) => [
+      ...table.sequences.map(
+        ({ name, definition }) => `CREATE SEQUENCE ${quote(name)} ${definition}`,
+      ),
       `CREATE TABLE ${quote(table.name)} (${table.columns.map(columnDefinition).join(', ')})`,
-    )
-    for (const { name, column } of table.sequences) {
-      await target.query(
-        `ALTER SEQUENCE ${quote(name)} OWNED BY ${quote(table.name)}.${quote(column)}`,
-      )
-    }
-  }
+      ...table.sequences.map(
+        ({ name, column }) =>
+          `ALTER SEQUENCE ${quote(name)} OWNED BY ${quote(table.name)}.${quote(column)}`,
+      ),
+    ]),
+  ])
   return enums
 }
 
@@ -169,32 +181,31 @@ export const finishTables = async (
   source: PgCatalog,
   target: Client,
 ): Promise<void> => {
-  for (const { table: name } of create) {
-    const table = source.tables.get(name) as PgTable
-    for (const constraint of table.constraints) {
-      await target.query(
-        `ALTER TABLE ${quote(name)} ADD CONSTRAINT ${quote(constraint.name)} ${constraint.definition}`,
-      )
-    }
-    for (const index of table.indexes) {
-      await target.query(index)
-    }
-    const counted = [
-      ...table.sequences.map(({ column }) => column),
-      ...table.columns.filter(({ identity }) => identity).map((column) => column.name),
-    ]
-    for (const column of counted) {
-      // From the records, not the source's counter: a login that can only read tables isn't
-      // allowed to see it.
-      await target.query(
-        `SELECT setval(pg_get_serial_sequence(${text(`${quote(NEW_SCHEMA)}.${quote(name)}`)}, ${text(column)}),
-           COALESCE(MAX(${quote(column)}), 1), MAX(${quote(column)}) IS NOT NULL) FROM ${quote(name)}`,
-      )
-    }
-    if (table.hasRowSecurity) {
-      await target.query(`ALTER TABLE ${quote(name)} ENABLE ROW LEVEL SECURITY`)
-    }
-  }
+  await batch(
+    target,
+    create.flatMap(({ table: name }) => {
+      const table = source.tables.get(name) as PgTable
+      const counted = [
+        ...table.sequences.map(({ column }) => column),
+        ...table.columns.filter(({ identity }) => identity).map((column) => column.name),
+      ]
+      return [
+        ...table.constraints.map(
+          (constraint) =>
+            `ALTER TABLE ${quote(name)} ADD CONSTRAINT ${quote(constraint.name)} ${constraint.definition}`,
+        ),
+        ...table.indexes,
+        // From the records, not the source's counter: a login that can only read tables isn't
+        // allowed to see it.
+        ...counted.map(
+          (column) =>
+            `SELECT setval(pg_get_serial_sequence(${text(`${quote(NEW_SCHEMA)}.${quote(name)}`)}, ${text(column)}),
+               COALESCE(MAX(${quote(column)}), 1), MAX(${quote(column)}) IS NOT NULL) FROM ${quote(name)}`,
+        ),
+        ...(table.hasRowSecurity ? [`ALTER TABLE ${quote(name)} ENABLE ROW LEVEL SECURITY`] : []),
+      ]
+    }),
+  )
 }
 
 export type Link = {
@@ -223,11 +234,41 @@ export const clearBrokenLinks = async ({
   /** Called before a table is changed. */
   save?: (link: Link) => Promise<void>
 }): Promise<void> => {
+  const needed = (table: string, key: Link['key']) =>
+    new DbCopyError(
+      `"${table}" needs its "${key.refTable}", and some of them wouldn't be there. Give both the same rule. Nothing was changed.`,
+    )
+  const change = ({ broken, key, table }: Link): string => {
+    const at = `${quote(own)}.${quote(table)}`
+    return key.onDelete === 'cascade'
+      ? `DELETE FROM ${at} t WHERE ${broken}`
+      : `UPDATE ${at} t SET ${key.columns.map((column) => `${quote(column)} = NULL`).join(', ')} WHERE ${broken}`
+  }
   // Removing a row can break a link to it, so this goes round until nothing changes.
   for (let changed = true, round = 0; changed; round++) {
     changed = false
     if (round > 100) {
       throw new DbCopyError("The links between these tables couldn't be worked out.")
+    }
+    if (!save) {
+      // One request a round, in the same order. A failed check stops the copy, and its
+      // caller rolls back whatever ran after it.
+      const results = await batch(
+        client,
+        links.map((link) =>
+          link.isRequired
+            ? `SELECT 1 FROM ${quote(own)}.${quote(link.table)} t WHERE ${link.broken} LIMIT 1`
+            : change(link),
+        ),
+      )
+      for (const [index, link] of links.entries()) {
+        const { rowCount, rows } = results[index]
+        if (link.isRequired && rows.length) {
+          throw needed(link.table, link.key)
+        }
+        changed ||= !link.isRequired && link.key.onDelete === 'cascade' && Boolean(rowCount)
+      }
+      continue
     }
     for (const link of links) {
       const { broken, isRequired, key, table } = link
@@ -235,18 +276,12 @@ export const clearBrokenLinks = async ({
       if (isRequired) {
         const { rows } = await client.query(`SELECT 1 FROM ${at} t WHERE ${broken} LIMIT 1`)
         if (rows.length) {
-          throw new DbCopyError(
-            `"${table}" needs its "${key.refTable}", and some of them wouldn't be there. Give both the same rule. Nothing was changed.`,
-          )
+          throw needed(table, key)
         }
         continue
       }
-      await save?.(link)
-      const { rowCount } = await client.query(
-        key.onDelete === 'cascade'
-          ? `DELETE FROM ${at} t WHERE ${broken}`
-          : `UPDATE ${at} t SET ${key.columns.map((column) => `${quote(column)} = NULL`).join(', ')} WHERE ${broken}`,
-      )
+      await save(link)
+      const { rowCount } = await client.query(change(link))
       changed ||= key.onDelete === 'cascade' && Boolean(rowCount)
     }
   }

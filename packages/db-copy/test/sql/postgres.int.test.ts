@@ -38,6 +38,55 @@ describe('Postgres on its own', () => {
   })
   afterAll(() => world?.stop())
 
+  // DB_COPY_TEST_LATENCY=180 holds each answer back that long, like a server in Sydney
+  // reached from the US, to see what a slow link does to a whole copy.
+  const delay = Number(process.env.DB_COPY_TEST_LATENCY ?? 0)
+  it(
+    'takes about the same number of round trips however many tables there are',
+    async () => {
+      const withExtra =
+        (count: number): Parameters<World['site']>[1] =>
+        (config) => ({
+          ...config,
+          collections: [
+            ...(config.collections ?? []),
+            ...Array.from({ length: count }, (_, index) => ({
+              slug: `extra-${index}`,
+              fields: [
+                { name: 'title', type: 'text' as const },
+                {
+                  name: 'tags',
+                  type: 'array' as const,
+                  fields: [{ name: 'tag', type: 'text' as const }],
+                },
+              ],
+            })),
+          ],
+        })
+      const tripsWith = async (extra: number) => {
+        const live = await world.site('live', withExtra(extra))
+        const laptop = await world.site('laptop', withExtra(extra))
+        const link = await proxy(laptop.uri, { delay })
+        try {
+          await runCopy(
+            { collections, databases: { live: { read: live.uri }, local: { write: link.uri } } },
+            undefined,
+            { confirm: 'local' },
+          )
+          return link.roundTrips()
+        } finally {
+          link.stop()
+        }
+      }
+      const few = await tripsWith(0)
+      const many = await tripsWith(10)
+      // Ten more collections are twenty more tables. Loading each one is a round trip; making,
+      // finishing, moving and sharing them used to be about twenty more each.
+      expect((many - few) / 20).toBeLessThanOrEqual(2)
+    },
+    delay ? 600_000 : undefined,
+  )
+
   it('insists on a login that can only read', async () => {
     const live = await world.site('live')
     const laptop = await world.site()
@@ -48,17 +97,26 @@ describe('Postgres on its own', () => {
     )
     const run = (login: string) =>
       runCopy(
-        { collections, from: as(live.uri, login), targets: { local: { to: laptop.uri } } },
+        {
+          collections,
+          databases: { live: { read: as(live.uri, login) }, local: { write: laptop.uri } },
+        },
         undefined,
         { allowWritableSource: false },
       )
-    await expect(run('writer')).rejects.toThrow(/can change the live database \(delete\)/)
-    await expect(run('becomes_writer')).rejects.toThrow(/can change the live database \(delete\)/)
-    await expect(run('one_column')).rejects.toThrow(/can change the live database \(update\)/)
+    await expect(run('writer')).rejects.toThrow(/The login for "live" can change it \(delete\)/)
+    await expect(run('becomes_writer')).rejects.toThrow(
+      /The login for "live" can change it \(delete\)/,
+    )
+    await expect(run('one_column')).rejects.toThrow(/The login for "live" can change it \(update\)/)
     await expect(
-      runCopy({ collections, from: live.uri, targets: { local: { to: laptop.uri } } }, undefined, {
-        allowWritableSource: false,
-      }),
+      runCopy(
+        { collections, databases: { live: { read: live.uri }, local: { write: laptop.uri } } },
+        undefined,
+        {
+          allowWritableSource: false,
+        },
+      ),
     ).rejects.toThrow(/superuser/)
     await run('reader')
     expect(await laptop.read()).toEqual({
@@ -77,8 +135,7 @@ describe('Postgres on its own', () => {
     )
     const config = {
       collections,
-      from: as(live.uri, 'reader'),
-      targets: { local: { to: laptop.uri } },
+      databases: { live: { read: as(live.uri, 'reader') }, local: { write: laptop.uri } },
     }
     await expect(runCopy(config)).rejects.toThrow(/isn't allowed to see every row.*BYPASSRLS/)
     await query(live.uri, 'ALTER ROLE reader BYPASSRLS')
@@ -108,9 +165,9 @@ describe('Postgres on its own', () => {
       )
     const before = await access()
     await runCopy(
-      { collections, from: live.uri, targets: { staging: { to: other.uri } } },
-      { targetName: 'staging' },
-      { ...elsewhere, confirm: databaseName(other.uri) },
+      { collections, databases: { live: { read: live.uri }, staging: { write: other.uri } } },
+      { from: 'live', to: 'staging' },
+      { ...elsewhere, confirm: 'staging' },
     )
     const byOwner = (rows: any[]) =>
       rows.map(({ relacl, ...row }) => ({
@@ -146,13 +203,12 @@ describe('Postgres on its own', () => {
     const { said } = await runCopy(
       {
         collections,
-        from,
+        databases: { live: { read: from }, local: { write: to } },
         schema: 'cms',
         tables: { places: 'copy' },
-        targets: { local: { to } },
       },
       undefined,
-      { confirm: databaseName(to) },
+      { confirm: 'local' },
     )
     expect(said.join('\n')).toContain('No rule, so left alone: better_auth')
     expect(await query(to, 'SELECT * FROM cms.better_auth')).toEqual([{ id: 'own' }])
@@ -175,7 +231,10 @@ describe('Postgres on its own', () => {
       `CREATE FUNCTION nothing() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
        CREATE TRIGGER audit BEFORE INSERT ON pages FOR EACH ROW EXECUTE FUNCTION nothing()`,
     )
-    const config = { collections, from: live.uri, targets: { local: { to: other.uri } } }
+    const config = {
+      collections,
+      databases: { live: { read: live.uri }, local: { write: other.uri } },
+    }
     const { said } = await runCopy(config)
     expect(said.join('\n')).toMatch(/Triggers and access policies.*pages/)
 
@@ -209,9 +268,12 @@ describe('Postgres on its own', () => {
        INSERT INTO reports.daily VALUES (1)`,
     )
     const before = await databases.dump(other.uri)
-    const config = { collections, from: live.uri, targets: { staging: { to: other.uri } } }
-    const options = { ...elsewhere, confirm: databaseName(other.uri) }
-    const typed = { targetName: 'staging' }
+    const config = {
+      collections,
+      databases: { live: { read: live.uri }, staging: { write: other.uri } },
+    }
+    const options = { ...elsewhere, confirm: 'staging' }
+    const typed = { from: 'live', to: 'staging' }
     const result = await runCopy(config, typed, options).then(
       () => 'copied',
       (error: Error) => error.message,
@@ -225,9 +287,12 @@ describe('Postgres on its own', () => {
     const live = await world.site('live')
     const other = await world.site('staging')
     const before = await databases.dump(other.uri)
-    const config = { collections, from: live.uri, targets: { staging: { to: other.uri } } }
-    const options = { ...elsewhere, confirm: databaseName(other.uri) }
-    const typed = { targetName: 'staging' }
+    const config = {
+      collections,
+      databases: { live: { read: live.uri }, staging: { write: other.uri } },
+    }
+    const options = { ...elsewhere, confirm: 'staging' }
+    const typed = { from: 'live', to: 'staging' }
     const person = script()
     const { say } = person.terminal
     let isBroken: Promise<unknown> | undefined
@@ -248,8 +313,8 @@ describe('Postgres on its own', () => {
     await expect(runRestore(config, typed, options)).rejects.toThrow(/no copy to undo/)
   })
 
-  const toStaging = { targetName: 'staging' }
-  const sure = (uri: string) => ({ ...elsewhere, confirm: databaseName(uri) })
+  const toStaging = { from: 'live', to: 'staging' }
+  const sure = { ...elsewhere, confirm: 'staging' }
 
   it('runs `after` on the target, even when live goes by another name', async () => {
     const live = await world.site('live')
@@ -260,8 +325,10 @@ describe('Postgres on its own', () => {
     await runCopy(
       {
         collections,
-        from: live.uri,
-        targets: { local: { after: `node -e "${code.replace(/\s+/g, ' ')}"`, to: laptop.uri } },
+        databases: {
+          live: { read: live.uri },
+          local: { after: `node -e "${code.replace(/\s+/g, ' ')}"`, write: laptop.uri },
+        },
       },
       undefined,
       { environment: { ...process.env, DATABASE_URL: other.uri } },
@@ -283,11 +350,13 @@ describe('Postgres on its own', () => {
         runCopy(
           {
             collections,
-            from: live.uri,
-            targets: { staging: { to: other.uri.replace(/\/[^/]+$/, '') } },
+            databases: {
+              live: { read: live.uri },
+              staging: { write: other.uri.replace(/\/[^/]+$/, '') },
+            },
           },
           toStaging,
-          { ...elsewhere, confirm: 'postgres' },
+          { ...elsewhere, confirm: 'staging' },
         ),
       ).rejects.toThrow(/doesn't say which database/)
     } finally {
@@ -321,9 +390,9 @@ describe('Postgres on its own', () => {
        ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO site`,
     )
     await runCopy(
-      { collections, from: live.uri, targets: { staging: { to: other.uri } } },
+      { collections, databases: { live: { read: live.uri }, staging: { write: other.uri } } },
       toStaging,
-      sure(other.uri),
+      sure,
     )
     const site = as(other.uri, 'site')
     await query(site, `INSERT INTO roles (name) VALUES ('added by the app')`)
@@ -353,11 +422,10 @@ describe('Postgres on its own', () => {
     await runCopy(
       {
         collections: rules,
-        from: as(live.uri, 'some_tables'),
-        targets: { staging: { to: other.uri } },
+        databases: { live: { read: as(live.uri, 'some_tables') }, staging: { write: other.uri } },
       },
       toStaging,
-      { ...sure(other.uri), allowWritableSource: false },
+      { ...sure, allowWritableSource: false },
     )
     const now = await other.read(false)
     expect(now.media).toHaveLength(1)
@@ -382,9 +450,9 @@ describe('Postgres on its own', () => {
     }
     await expect(
       runCopy(
-        { collections, from: live.uri, targets: { staging: { to: other.uri } } },
+        { collections, databases: { live: { read: live.uri }, staging: { write: other.uri } } },
         toStaging,
-        { ...sure(other.uri), open: (args) => postgres.open({ ...args, patience: '1s' } as never) },
+        { ...sure, open: (args) => postgres.open({ ...args, patience: '1s' } as never) },
         person,
       ),
     ).rejects.toThrow(/Something else was using these tables/)
@@ -399,11 +467,14 @@ describe('Postgres on its own', () => {
     const claim = `CREATE TABLE brought_along (id int PRIMARY KEY); INSERT INTO brought_along VALUES (1);
       ALTER EXTENSION plpgsql ADD TABLE brought_along`
     await query(live.uri, claim)
-    const config = { collections, from: live.uri, targets: { staging: { to: other.uri } } }
-    const { said } = await runCopy(config, toStaging, sure(other.uri))
+    const config = {
+      collections,
+      databases: { live: { read: live.uri }, staging: { write: other.uri } },
+    }
+    const { said } = await runCopy(config, toStaging, sure)
     expect(said.join('\n')).not.toContain('brought_along')
     await query(other.uri, claim)
-    await runRestore(config, toStaging, sure(other.uri))
+    await runRestore(config, toStaging, sure)
     expect(await query(other.uri, 'SELECT id FROM brought_along')).toEqual([{ id: 1 }])
     expect((await other.read(false)).pages).toEqual(other.contents!.pages)
   })
@@ -422,7 +493,10 @@ describe('Postgres on its own', () => {
       `CREATE EXTENSION pg_trgm; CREATE INDEX search ON pages USING gin (slug gin_trgm_ops)`,
     )
     await query(other.uri, 'CREATE SCHEMA extensions; CREATE EXTENSION pg_trgm SCHEMA extensions')
-    const config = { collections, from: live.uri, targets: { local: { to: other.uri } } }
+    const config = {
+      collections,
+      databases: { live: { read: live.uri }, local: { write: other.uri } },
+    }
     await expect(runCopy(config)).rejects.toThrow(/ALTER EXTENSION "pg_trgm" SET SCHEMA "public"/)
     await query(other.uri, 'ALTER EXTENSION pg_trgm SET SCHEMA public')
     await runCopy(config)

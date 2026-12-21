@@ -226,18 +226,42 @@ export const everyKind = (): Databases[] => [
   ...(process.env.DB_COPY_TEST_LIBSQL ? [hostedSqliteDatabases()] : []),
 ]
 
-/** Another address for the same server, the way a tunnel or a pooler gives it one. */
-export const proxy = async (uri: string): Promise<{ stop: () => void; uri: string }> => {
+/**
+ * Another address for the same server, the way a tunnel or a pooler gives it one. It counts
+ * round trips, the end of each request the server answers, and can hold each answer back to
+ * play a server on the other side of the world.
+ */
+export const proxy = async (
+  uri: string,
+  { delay = 0 }: { delay?: number } = {},
+): Promise<{ roundTrips: () => number; stop: () => void; uri: string }> => {
   const { hostname, port } = new URL(uri)
+  let roundTrips = 0
   const server = createServer((socket) => {
     const other = connect(Number(port), hostname)
-    socket.pipe(other).pipe(socket)
+    socket.pipe(other)
+    // Postgres's answers are messages: a type, then their length. "Ready for query" ends each.
+    let unread = Buffer.alloc(0)
+    other.on('data', (chunk: Buffer) => {
+      unread = Buffer.concat([unread, chunk])
+      while (unread.length >= 5 && unread.length >= 1 + unread.readInt32BE(1)) {
+        roundTrips += unread[0] === 0x5a ? 1 : 0
+        unread = unread.subarray(1 + unread.readInt32BE(1))
+      }
+      if (delay) {
+        setTimeout(() => socket.write(chunk), delay)
+      } else {
+        socket.write(chunk)
+      }
+    })
+    other.on('end', () => setTimeout(() => socket.end(), delay))
     for (const end of [socket, other]) {
       end.on('error', () => {})
     }
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   return {
+    roundTrips: () => roundTrips,
     stop: () => server.close(),
     uri: uri.replace(`:${port}`, `:${(server.address() as { port: number }).port}`),
   }

@@ -6,6 +6,7 @@ import type { Engine, OpenArgs, Session, Summary } from '../../engine.js'
 import type { LiteCatalog, LiteTable, Reader } from './catalog.js'
 
 import { loadDriver } from '../../driver.js'
+import { sourceOf } from '../../engine.js'
 import { DbCopyError } from '../../errors.js'
 import { redact } from '../index.js'
 import { wholeVersionsNote } from '../rules.js'
@@ -114,12 +115,13 @@ const open = async ({ config, directory, run }: OpenArgs): Promise<Session> => {
     return transaction
   }
   const isLocalFile = isFile(run.target)
-  let from!: Reader
+  // Undoing a copy has no source, and never asks for one.
   let source!: Reader
   let target!: Client
   const connectAll = async ({ create }: { create: boolean }) => {
-    from = await connectToRead(run.from, '`from`')
-    source = run.sourceName ? await connectToRead(run.source, `"${run.sourceName}"`) : from
+    if (run.source) {
+      source = await connectToRead(run.source, `"${run.sourceName}"`)
+    }
     // Opening a file that isn't there would create it, and nobody has agreed to that yet.
     const isMissing = isLocalFile && !fs.existsSync(pathOf(run.target))
     target = await connect(run.target, `"${run.targetName}"`, isMissing && !create)
@@ -303,11 +305,13 @@ const open = async ({ config, directory, run }: OpenArgs): Promise<Session> => {
     },
     hosts: [],
     isLocal: () => Promise.resolve(hasLocalAddress(run.target)),
-    isSameAs: async (other) => {
-      const [uri, reader] = other === 'from' ? [run.from, from] : [run.source, source]
-      return isFile(uri) && isLocalFile
-        ? isSameFile(run.target, uri)
-        : (await fingerprint(reader)) === (await fingerprint(target))
+    isSameAsSource: async () => {
+      if (!run.source) {
+        return false
+      }
+      return isFile(run.source) && isLocalFile
+        ? isSameFile(run.target, run.source)
+        : (await fingerprint(source)) === (await fingerprint(target))
     },
     load: async (say) => {
       const { plan, sourceCatalog, targetCatalog } = ready()
@@ -395,7 +399,7 @@ const open = async ({ config, directory, run }: OpenArgs): Promise<Session> => {
     plan: async () => {
       const sourceCatalog = await readCatalog(source)
       if (!sourceCatalog.size) {
-        throw new DbCopyError(`There are no tables in ${describe(run.source)} to copy.`)
+        throw new DbCopyError(`There are no tables in ${describe(sourceOf(run))} to copy.`)
       }
       const targetCatalog = await readCatalog(target)
       const plan = await planTables({
@@ -476,7 +480,7 @@ const open = async ({ config, directory, run }: OpenArgs): Promise<Session> => {
       })
     },
     undo: () => undo(target),
-    writePrivileges: () => Promise.resolve(writePrivileges(run.from)),
+    writePrivileges: () => Promise.resolve(run.source ? writePrivileges(run.source) : []),
   }
 }
 
@@ -488,6 +492,7 @@ export const sqlite: Engine = {
   hostsOf,
   isAddress,
   matches,
+  matchesPin: pointsAtSame,
   mistakenHint:
     "If it's a clone of that database, it can't be told apart yet. Delete its tables first, or start with an empty database.",
   open,

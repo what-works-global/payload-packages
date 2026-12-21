@@ -11,7 +11,6 @@ import type { LooseConfig } from '../../src/types.js'
 
 import { verify } from '../../src/engines/mongo/load.js'
 import { Loader } from '../../src/engines/mongo/tools.js'
-import { databaseName } from '../../src/engines/mongo/uri.js'
 import { startPayload } from '../shared/payload.js'
 import {
   contents,
@@ -25,7 +24,7 @@ import {
   type World,
 } from './world.js'
 
-const toStaging = { targetName: 'staging' }
+const toStaging = { from: 'live', to: 'staging' }
 
 describe.skipIf(!tools)('following the rules on MongoDB', () => {
   let world: World
@@ -41,8 +40,11 @@ describe.skipIf(!tools)('following the rules on MongoDB', () => {
     await production.collection('media').insertOne({ _id: id(), alt: 'live' })
     await staging.collection('pages').insertOne({ _id: id(), title: 'own' })
     await staging.collection('media').insertOne({ _id: id(), alt: 'own' })
-    const config = { collections, from: uri('live'), targets: { staging: { to: uri('staging') } } }
-    const options = { ...elsewhere, confirm: databaseName(uri('staging')) }
+    const config = {
+      collections,
+      databases: { live: { read: uri('live') }, staging: { write: uri('staging') } },
+    }
+    const options = { ...elsewhere, confirm: 'staging' }
     return { config, options, production, staging, uri }
   }
   /** This run's own folders, since other test files are running too, and the one left behind. */
@@ -95,12 +97,11 @@ describe.skipIf(!tools)('following the rules on MongoDB', () => {
     await runCopy(
       {
         collections: { pages: 'copy', users: 'empty' },
-        from: uri('live'),
+        databases: { live: { read: uri('live') }, staging: { write: uri('staging') } },
         names: { pages: 'articles' },
-        targets: { staging: { to: uri('staging') } },
       },
       toStaging,
-      { ...elsewhere, confirm: databaseName(uri('staging')) },
+      { ...elsewhere, confirm: 'staging' },
     )
     const staging = await open('staging')
     const { docs } = await staging.find({ collection: 'pages', draft: true } as never)
@@ -292,8 +293,10 @@ describe.skipIf(!tools)('following the rules on MongoDB', () => {
       })
       const config: LooseConfig = {
         collections: { pages: 'copy', users: 'empty' },
-        from: address('reader:pw', 'limited'),
-        targets: { staging: { to: uri('staging') } },
+        databases: {
+          live: { read: address('reader:pw', 'limited') },
+          staging: { write: uri('staging') },
+        },
       }
       const names = can('', ['listCollections'])
       await db.command({
@@ -318,8 +321,10 @@ describe.skipIf(!tools)('following the rules on MongoDB', () => {
       await runCopy(
         {
           collections: { pages: 'copy' },
-          from: address('root:pw', ''),
-          targets: { staging: { to: uri('staging') } },
+          databases: {
+            live: { read: address('root:pw', '') },
+            staging: { write: uri('staging') },
+          },
         },
         toStaging,
         options,

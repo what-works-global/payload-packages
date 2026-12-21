@@ -1,7 +1,7 @@
 {
   "name": "@whatworks/payload-db-copy",
   "version": "0.1.0",
-  "description": "Command-line tool that copies a Payload production database to a laptop or staging, with a rule for each collection: copy it, empty it, or keep what's there. Only ever reads from production. Works with MongoDB, Postgres and SQLite.",
+  "description": "Command-line tool that copies a Payload database between named databases, such as production to a laptop or to staging, with a rule for each collection: copy it, empty it, or keep what's there. Never writes to a database without a write login. Works with MongoDB, Postgres and SQLite.",
   "license": "MIT",
   "type": "module",
   "main": "./src/index.ts",
