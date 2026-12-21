@@ -20,7 +20,7 @@
     "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json,md}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,cjs,json,md}\"",
     "lint": "pnpm -r lint",
-    "release": "pnpm build && changeset publish",
+    "release": "changeset publish",
     "start-db": "docker compose -p payload-databases up -d",
     "sync:package-scripts": "node scripts/sync-package-scripts.mjs",
     "sync:publish-config": "node scripts/sync-publish-config.mjs",

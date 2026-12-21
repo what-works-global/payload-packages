@@ -19,8 +19,8 @@
 // correctly-substituted tarball. The only reliable defense is to ensure publish always runs
 // through pnpm — which this guard enforces.
 //
-// Sanctioned release path: `pnpm release` (build + `changeset publish`, which invokes
-// `pnpm publish` per package). CI's release workflow uses it.
+// Sanctioned release path: `pnpm release` (`changeset publish`, which invokes
+// `pnpm publish` per package; `prepublishOnly` builds each one). CI's release workflow uses it.
 //
 // Escape hatch (discouraged, for genuine emergencies only):
 //   ALLOW_NON_PNPM_PUBLISH=1 npm publish
