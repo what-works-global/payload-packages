@@ -13,6 +13,8 @@ Algolia search sync for Payload with defaults that hold up in production: draft-
 
 - **Best-effort records by default.** The plugin walks each collection's field config alongside the document and compresses every `text`, `textarea`, and `richText` value — through tabs, groups, rows, collapsibles, arrays, and blocks — into a single `content` attribute, in document order. Add a block with a text field and it's searchable the moment an editor saves. `title`, `path`, and `breadcrumbs` come along automatically.
 - **Draft- and autosave-aware.** First drafts are never indexed, autosaves on top of a published doc don't overwrite the published record, unpublishing/trashing/deleting removes the record. Safe with `autosave` intervals in the hundreds of milliseconds.
+- **Long pages and page sections.** `splitContent` spreads long text over several records instead of cutting it off, and `records` can make one per section so that a result links straight to it. See [Several records per document](#several-records-per-document).
+- **More than one index.** Keep public and members-only text in separate indexes, each with its own record shaping. See [Several indexes](#several-indexes).
 - **Reindex from the admin.** An icon in the admin header opens a modal to rebuild the whole index or a single collection, plus an access-controlled endpoint and a programmatic `runAlgoliaReindex(payload)` for scripts and cron. Full reindexes are **atomic** (`replaceAllObjects`) — search keeps working mid-rebuild and stale records are pruned.
 - **Index settings live in code.** `searchableAttributes`, snippeting, and faceting are pushed to Algolia on every reindex, so relevance config is reviewable and reproducible instead of hand-edited in the dashboard.
 - **Headless frontend search.** A `/react` entry ships `useAlgoliaSearch` (debounced search-as-you-type, typed to the record shape), `useHitCursor` (keyboard navigation), `useInsights` (click/conversion analytics), and dependency-free `<Highlight>`/`<Snippet>` components — a complete quick-search UI without `react-instantsearch`, with zero styling imposed.
@@ -68,7 +70,7 @@ Missing credentials don't crash the boot: the plugin logs a warning and pauses s
 
 ## The record shape
 
-Every document becomes one lean, text-only record:
+Every document becomes one lean, text-only record, unless you ask for [several](#several-records-per-document):
 
 ```jsonc
 {
@@ -221,6 +223,76 @@ collections: {
 
 **Rich text.** Lexical states go through the official `convertLexicalToPlaintext` when `@payloadcms/richtext-lexical` is installed (it's an optional peer). Pass `richTextConverters` to teach it custom nodes (e.g. blocks inside rich text), or replace extraction entirely with `richTextToText: (value) => string`. Without the package, a dependency-free extractor collects text nodes from Lexical and Slate states alike, including stringified ones.
 
+## Several records per document
+
+One record per document suits short pages. For long ones, either option below makes as many records as needed, and both can be used together.
+
+**`splitContent: true`** keeps all of a document's text. Instead of cutting `content` off at `contentLimit`, it starts another record, dividing at the end of a paragraph (or, when a single paragraph is too long, a sentence, then a word). Every part repeats the title, path and other attributes. `contentLimit` becomes the size of each part, measured in bytes because that is how Algolia limits records.
+
+**`records`** lets you decide, e.g. one record per section so that a result can link to it:
+
+```ts
+collections: {
+  pages: {
+    splitContent: true, // long sections are divided too
+    records: ({ defaultRecord, doc }) => {
+      if (doc.hideFromSearch) return null // or [] — removes what was indexed
+      return doc.sections.map((section) => ({
+        title: defaultRecord.title,
+        section: section.heading,
+        content: section.text,
+        path: `${defaultRecord.path}#${section.anchor}`,
+      }))
+    },
+  },
+},
+```
+
+Use `records` or `record` for a collection, not both. Return `undefined` to index the default record alone.
+
+Each record gets these attributes, which a callback can't override:
+
+```jsonc
+{
+  "objectID": "pages:12#1", // the first record is "pages:12", then #1, #2, …
+  "documentID": "pages:12", // the same on all of them
+  "recordIndex": 1,
+  "collection": "pages",
+  "_tags": ["pages:12"], // added to any tags you set
+}
+```
+
+- **Saving** writes the new records, then removes any left over from a longer version. **Unpublishing, trashing or deleting** removes them all. They are found by `_tags`, which Algolia can always filter on, so this works before the first reindex and with `indexSettings: false`.
+- **Results are grouped.** The default index settings gain `attributeForDistinct: 'documentID'` and `distinct: true`, so each document appears once, as its best-matching record. To show several sections per document, pass a number: `useAlgoliaSearch({ …, searchParams: { distinct: 3 } })`.
+- **Reindex once** after adding or removing either option.
+- Each save also runs a `deleteBy`, which Algolia [rate-limits](https://support.algolia.com/hc/articles/4406975251089-Is-there-a-rate-limit-for-indexing-on-Algolia). A bulk import of thousands of documents can reach that limit; failures are logged, and a reindex afterwards puts them right.
+
+## Several indexes
+
+Use `indexes` in place of `algolia.index` and `collections`:
+
+```ts
+algoliaSearchPlugin({
+  algolia: { appId, apiKey },
+  indexes: {
+    public: {
+      index: process.env.ALGOLIA_PUBLIC_INDEX,
+      collections: { pages: { records: publicSections }, news: true },
+    },
+    members: {
+      index: process.env.ALGOLIA_MEMBERS_INDEX,
+      collections: { pages: { records: allSections }, news: true },
+      indexSettings: { hitsPerPage: 10 }, // replaces the top-level one
+    },
+  },
+})
+```
+
+- Every save updates each index that holds the collection. They are written separately, so one failing doesn't stop the others.
+- A rebuild covers all of them, and reads each document once.
+- Two entries with the same index name stop the app from starting, because that would mix what you meant to keep apart. If any name is missing, all sync pauses.
+- The plugin decides what is _written_ where. Who may _search_ the members index is up to your app: never put a key that can read it in the browser.
+
 ## Reindexing
 
 - **Admin header action** — an icon next to the other header controls opens the reindex modal: rebuild everything atomically, reindex one collection at a time, and see per-collection record counts as runs finish. Hide it for everyone with `reindex.button: false`.
@@ -231,10 +303,12 @@ collections: {
   import { runAlgoliaReindex } from '@whatworks/payload-algolia-search'
 
   const result = await runAlgoliaReindex(payload) // or (payload, { collection: 'pages' })
-  // { indexed: { pages: 42, news: 128 }, mode: 'all', total: 170 }
+  // { indexed: { pages: 42, news: 128 }, mode: 'all', total: 170 } — counts of records
   ```
 
 Only published documents are fetched for drafts-enabled collections; trashed documents are skipped.
+
+**Refusing a rebuild that would empty the index.** A half-finished import, or a server pointed at the wrong database, can make a rebuild replace live search with almost nothing. Set `reindex.maxShrink` to the largest share of records a rebuild may remove, e.g. `0.5` for half. Beyond that it stops before writing anything: the admin modal explains and offers "Rebuild anyway", the endpoint answers `409` (repeat with `?force=true`), and `runAlgoliaReindex` throws a `ReindexShrinkError` (pass `force: true`). Every index is checked before any is written.
 
 ## All options
 
@@ -244,15 +318,21 @@ algoliaSearchPlugin({
   // sync pauses with a warning until they're set
   algolia: { appId, apiKey, index, clientOptions? },
 
+  indexes?: {                         // in place of algolia.index + collections
+    [key]: { index, collections, indexSettings? },
+  },
+
   collections: {
     pages: true,  // defaults
     drafts: false, // same as omitting — handy for conditional config
     news: {
       excludeFields?: string[],       // replace the effective exclude list
-      contentLimit?: number,          // per-collection content cap
+      contentLimit?: number,          // per-collection content cap (bytes per part with splitContent)
+      splitContent?: boolean,         // several records instead of cutting long text off
       getPath?: ({ collection, doc, req }) => string | null | undefined, // override the global getPath
       record?: ({ collection, doc, req, defaultRecord }) => record | null | undefined,
-      // ^ doc is typed from your generated Payload types in both callbacks
+      records?: ({ collection, doc, req, defaultRecord }) => record[] | null | undefined, // instead of record
+      // ^ doc is typed from your generated Payload types in every callback
     },
   },
 
@@ -271,6 +351,7 @@ algoliaSearchPlugin({
     access?: ({ req }) => boolean | Promise<boolean>, // guards the endpoint + header icon; default: any authenticated user
     batchSize?: number,               // default 100
     depth?: number,                   // default 0
+    maxShrink?: number,               // 0–1, refuse a rebuild removing more than this share; default: no check
     button?: boolean,                 // false hides the admin header icon
   },
 })
@@ -308,6 +389,8 @@ The promise handed to `waitUntil` never rejects — sync failures are logged thr
 `payload.logger` either way.
 
 ## How draft handling works
+
+With [several records per document](#several-records-per-document), "record" below means all of them.
 
 | Event                                      | Index action                          |
 | ------------------------------------------ | ------------------------------------- |

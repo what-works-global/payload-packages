@@ -1,10 +1,12 @@
 import type { PayloadRequest, SanitizedCollectionConfig } from 'payload'
 
-import type { AlgoliaSearchContext, BlocksMap, SearchRecord } from './types.js'
+import type { AlgoliaSearchContext, BlocksMap, SearchRecord, SearchRecordInput } from './types.js'
 
 import { extractDocumentText } from './extractText.js'
+import { isGroupedIndex, makesSeveralRecords } from './indexContexts.js'
 import { loadLexicalConverter } from './richText.js'
 import { getObjectID } from './shared.js'
+import { splitText } from './splitText.js'
 
 const toText = (value: unknown): string | undefined => {
   if (typeof value === 'string' && value.trim()) {
@@ -53,7 +55,10 @@ export interface BuildRecordArgs {
   req?: PayloadRequest
 }
 
-/** The best-effort record: title / path / breadcrumbs / compressed content. */
+/**
+ * The best-effort record: title / path / breadcrumbs / compressed content. With
+ * `splitContent` the content is complete, one paragraph per line.
+ */
 export const buildDefaultRecord = ({
   blocks,
   collection,
@@ -87,7 +92,10 @@ export const buildDefaultRecord = ({
     data: doc,
     exclude,
     fields: collection.fields,
-    limit: collectionOptions.contentLimit ?? context.contentLimit,
+    keepParagraphs: collectionOptions.splitContent,
+    limit: collectionOptions.splitContent
+      ? undefined
+      : (collectionOptions.contentLimit ?? context.contentLimit),
     richTextToText: context.richTextToText,
   })
 
@@ -102,29 +110,89 @@ export const buildDefaultRecord = ({
 }
 
 /**
- * Default record run through the collection's `record` transform (when set).
- * Returns `null` when the document should be kept out of the index.
+ * Give each record the keys that deletes and per-collection reindexes rely on.
+ * They are applied last, so a transform can't override them.
+ *
+ * The document's id also goes into `_tags`, because Algolia can always filter
+ * on that: removing an unpublished document's records must not depend on an
+ * index setting having been pushed first.
  */
-export const buildSearchRecord = async (args: BuildRecordArgs): Promise<null | SearchRecord> => {
+const assignKeys = (
+  records: SearchRecordInput[],
+  { collection, context, doc }: BuildRecordArgs,
+): SearchRecord[] => {
+  const slug = collection.slug
+  const documentID = getObjectID({ id: doc.id, collectionSlug: slug })
+  const group = isGroupedIndex(context.collections) ? { documentID } : {}
+  if (!makesSeveralRecords(context.collections[slug])) {
+    return records.map((record) => ({
+      ...record,
+      ...group,
+      collection: slug,
+      objectID: documentID,
+    }))
+  }
+  return records.map((record, recordIndex) => ({
+    ...record,
+    ...group,
+    _tags: [...new Set([documentID, ...[record._tags ?? []].flat()])],
+    collection: slug,
+    objectID: recordIndex === 0 ? documentID : `${documentID}#${recordIndex}`,
+    recordIndex,
+  }))
+}
+
+const splitContent = (record: SearchRecordInput, maxBytes: number): SearchRecordInput[] => {
+  if (typeof record.content !== 'string') {
+    return [record]
+  }
+  const parts = splitText(record.content, maxBytes)
+  if (parts.length === 0) {
+    return [record]
+  }
+  return parts.map((part) => ({ ...record, content: part.replace(/\s+/g, ' ') }))
+}
+
+/**
+ * Every record a document makes: the default one run through the collection's
+ * `record` / `records` transform, then divided when `splitContent` is on.
+ * Empty when the document should be kept out of the index.
+ */
+export const buildSearchRecords = async (args: BuildRecordArgs): Promise<SearchRecord[]> => {
   // make sure the (memoized) Lexical plaintext converter had a chance to load
   await loadLexicalConverter()
   const defaultRecord = buildDefaultRecord(args)
-  const transform = args.context.collections[args.collection.slug]?.record
-  if (!transform) {
-    return defaultRecord
-  }
-  const result = await transform({
+  const options = args.context.collections[args.collection.slug] ?? {}
+  const transformArgs = {
     collection: args.collection,
     defaultRecord,
     doc: args.doc,
     req: args.req,
-  })
-  if (result === undefined) {
-    return defaultRecord
   }
-  if (result === null) {
-    return null
+
+  let records: null | SearchRecordInput[] | undefined
+  if (options.records) {
+    records = await options.records(transformArgs)
+  } else if (options.record) {
+    const record = await options.record(transformArgs)
+    records = record && [record]
   }
-  // canonical keys always win so deletes and per-collection reindexes keep working
-  return { ...result, collection: defaultRecord.collection, objectID: defaultRecord.objectID }
+  if (records === null) {
+    return []
+  }
+  records ??= [defaultRecord]
+
+  if (options.splitContent) {
+    const maxBytes = options.contentLimit ?? args.context.contentLimit
+    records = records.flatMap((record) => splitContent(record, maxBytes))
+  }
+  return assignKeys(records, args)
 }
+
+/**
+ * The document's record, or `null` when it should be kept out of the index.
+ * Only the first one for a collection that makes several; see
+ * {@link buildSearchRecords}.
+ */
+export const buildSearchRecord = async (args: BuildRecordArgs): Promise<null | SearchRecord> =>
+  (await buildSearchRecords(args))[0] ?? null

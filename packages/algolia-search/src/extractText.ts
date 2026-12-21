@@ -53,6 +53,11 @@ export interface ExtractDocumentTextArgs {
   /** Field names (matched at any depth) or dot-paths from the document root. */
   exclude?: string[]
   fields: Field[]
+  /**
+   * Put each value and each paragraph on its own line, so the text can be
+   * divided between them later. Default: everything on one line.
+   */
+  keepParagraphs?: boolean
   /** Stop collecting once this many characters are gathered. */
   limit?: number
   /** Rich text extraction; defaults to the generic text-node walker. */
@@ -76,6 +81,7 @@ export const extractDocumentText = ({
   data,
   exclude = [],
   fields,
+  keepParagraphs = false,
   limit,
   richTextToText = extractRichTextText,
 }: ExtractDocumentTextArgs): string => {
@@ -90,12 +96,13 @@ export const extractDocumentText = ({
     if (typeof raw !== 'string') {
       return
     }
-    const text = raw.replace(/\s+/g, ' ').trim()
-    if (!text) {
-      return
+    for (const paragraph of keepParagraphs ? raw.split(/\n+/) : [raw]) {
+      const text = paragraph.replace(/\s+/g, ' ').trim()
+      if (text) {
+        parts.push(text)
+        length += text.length + 1
+      }
     }
-    parts.push(text)
-    length += text.length + 1
   }
 
   const pushScalars = (value: unknown): void => {
@@ -239,6 +246,6 @@ export const extractDocumentText = ({
 
   visitFields(fields, data, '')
 
-  const text = parts.join(' ')
+  const text = parts.join(keepParagraphs ? '\n' : ' ')
   return limit !== undefined && text.length > limit ? text.slice(0, limit) : text
 }

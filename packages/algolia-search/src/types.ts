@@ -7,9 +7,9 @@ import type {
   SanitizedCollectionConfig,
 } from 'payload'
 
-import type { SearchRecord } from './shared.js'
+import type { SearchRecord, SearchRecordInput } from './shared.js'
 
-export type { SearchRecord } from './shared.js'
+export type { SearchRecord, SearchRecordInput } from './shared.js'
 
 export type AlgoliaClient = ReturnType<typeof algoliasearch>
 
@@ -55,8 +55,24 @@ export type SearchRecordTransform<TSlug extends CollectionSlug = CollectionSlug>
   args: SearchRecordArgs<TSlug>,
 ) => null | Promise<null | SearchRecord | undefined> | SearchRecord | undefined
 
+/**
+ * Several records per document, e.g. one per page section. Return:
+ * - `undefined` — index `defaultRecord` alone
+ * - a list — index those, replacing every record the document had before
+ * - `null` or `[]` — keep this document out of the index (existing records are removed)
+ *
+ * `objectID`, `collection`, `documentID` and `recordIndex` are always assigned,
+ * and the document's id is added to `_tags`.
+ */
+export type SearchRecordsTransform<TSlug extends CollectionSlug = CollectionSlug> = (
+  args: SearchRecordArgs<TSlug>,
+) => null | Promise<null | SearchRecordInput[] | undefined> | SearchRecordInput[] | undefined
+
 export interface CollectionSearchOptions<TSlug extends CollectionSlug = CollectionSlug> {
-  /** Override the global `contentLimit` for this collection. */
+  /**
+   * Override the global `contentLimit` for this collection. With
+   * `splitContent` it is the size of each part, in bytes, instead of a cap.
+   */
   contentLimit?: number
   /**
    * Replace the effective exclude list (global `excludeFields` /
@@ -67,7 +83,35 @@ export interface CollectionSearchOptions<TSlug extends CollectionSlug = Collecti
   excludeFields?: string[]
   /** Override the global `getPath` for this collection. */
   getPath?: GetDocumentPath<TSlug>
+  /** Shape the document's one record. Use this or `records`, not both. */
   record?: SearchRecordTransform<TSlug>
+  /**
+   * Make several records from one document. Reindex once after adding or
+   * removing this option.
+   */
+  records?: SearchRecordsTransform<TSlug>
+  /**
+   * Spread long `content` over as many records as it needs, divided where
+   * paragraphs end, instead of cutting it off at `contentLimit`. Applies after
+   * `record` / `records`, so each part keeps that record's other attributes.
+   * Reindex once after changing it.
+   */
+  splitContent?: boolean
+}
+
+/** Collections to index, keyed by slug. */
+export type SearchCollections = {
+  [TSlug in CollectionSlug]?: boolean | CollectionSearchOptions<TSlug>
+}
+
+/** One of several indexes. See `AlgoliaSearchPluginConfig.indexes`. */
+export interface SearchIndexConfig {
+  /** What goes into this index, with its own record shaping per collection. */
+  collections: SearchCollections
+  /** Algolia index name. `undefined`/empty pauses all sync. */
+  index: string | undefined
+  /** Replaces the top-level `indexSettings` for this index. */
+  indexSettings?: AlgoliaIndexSettings | false
 }
 
 /**
@@ -99,6 +143,14 @@ export interface ReindexConfig {
   button?: boolean
   /** `depth` used when fetching documents for reindexing. Default 0. */
   depth?: number
+  /**
+   * Refuse a rebuild that would remove more than this share of the records
+   * (0–1), so a half-finished import or the wrong database can't empty live
+   * search. Nothing is written when it refuses. `0.5` stops a rebuild that
+   * would lose more than half. Override once with `?force=true`, `force: true`
+   * or the admin modal's "Rebuild anyway". Default: no check.
+   */
+  maxShrink?: number
   /** Root endpoint path (mounted under `/api`). Default `/algolia-search/reindex`. */
   path?: string
 }
@@ -136,10 +188,10 @@ export interface AlgoliaSearchPluginConfig {
     appId: string | undefined
     clientOptions?: AlgoliaClientOptions
     /**
-     * Name of the (single, shared) index all collections sync into.
-     * `undefined`/empty pauses sync — see `apiKey`.
+     * Name of the index all `collections` sync into. `undefined`/empty pauses
+     * sync — see `apiKey`. Leave it out when using `indexes`.
      */
-    index: string | undefined
+    index?: string | undefined
   }
   /**
    * Await Algolia writes inside hooks. Default `true` — durable in every
@@ -157,7 +209,7 @@ export interface AlgoliaSearchPluginConfig {
    * typed from your generated Payload types. `false`/`undefined` keeps the
    * collection out of the index (handy for conditional config).
    */
-  collections: { [TSlug in CollectionSlug]?: boolean | CollectionSearchOptions<TSlug> }
+  collections?: SearchCollections
   /** Character budget for the compressed `content` attribute. Default 4000. */
   contentLimit?: number
   /**
@@ -169,6 +221,13 @@ export interface AlgoliaSearchPluginConfig {
   /** Replace `defaultExcludeFields`. Spread the export to extend it instead. */
   excludeFields?: string[]
   getPath?: GetDocumentPath
+  /**
+   * Sync into several indexes, each with its own collections and record
+   * shaping — e.g. public text in one and members-only text in another. Keys
+   * are your names for them. Replaces `algolia.index` and `collections`; two
+   * entries may not share an index name.
+   */
+  indexes?: Record<string, SearchIndexConfig>
   /**
    * Merged over `defaultIndexSettings` and pushed to Algolia at the start of
    * every reindex (settings live in code, not the dashboard). `false` never
@@ -213,6 +272,12 @@ export interface AlgoliaSearchContext {
   excludeFields: string[]
   getClient: () => AlgoliaClient
   getPath?: GetDocumentPath
+  /**
+   * Only with the `indexes` option: a full context per index, by key. Pass one
+   * of these to the record builders; `collections` and `indexName` beside this
+   * are empty.
+   */
+  indexes?: Record<string, AlgoliaSearchContext>
   indexName: string
   indexSettings: AlgoliaIndexSettings | false
   reindex: {
@@ -220,6 +285,7 @@ export interface AlgoliaSearchContext {
     batchSize: number
     depth: number
     endpointEnabled: boolean
+    maxShrink?: number
     path: string
   }
   /** Resolved rich text extraction (user-supplied or the tiered default). */
